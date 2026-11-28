@@ -17,6 +17,7 @@ interface MusicRepository {
     suspend fun markTrackPlayed(trackId: Long)
     suspend fun updateTrackLyrics(trackId: Long, lyrics: String?)
     suspend fun updateTrackMetadata(trackId: Long, title: String, artist: String, album: String)
+    suspend fun updateTrackArtwork(trackId: Long, albumArtUri: String?)
     
     // Playlists
     fun getAllPlaylists(): Flow<List<Playlist>>

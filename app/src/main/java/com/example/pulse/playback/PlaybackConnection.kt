@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.Collections
@@ -53,12 +54,18 @@ class PlaybackConnection(
     private val _virtualizer = MutableStateFlow(0f)
     val virtualizer: StateFlow<Float> = _virtualizer.asStateFlow()
 
-    // Persisted Crossfade Preferences
+    // Persisted Crossfade & Resume Preferences
     val isCrossfadeEnabled: StateFlow<Boolean> = playerPreferences.isCrossfadeEnabled
         .stateIn(scope, SharingStarted.Eagerly, false)
 
     val crossfadeSeconds: StateFlow<Int> = playerPreferences.crossfadeSeconds
         .stateIn(scope, SharingStarted.Eagerly, 4)
+
+    val isResumePlaybackEnabled: StateFlow<Boolean> = playerPreferences.isResumePlaybackEnabled
+        .stateIn(scope, SharingStarted.Eagerly, true)
+
+    val trackResumePositions: StateFlow<Map<Long, Long>> = playerPreferences.trackResumePositions
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
     // Reactive Playback States backed by Media3 MediaControllerWrapper
     private val _currentTrack = MutableStateFlow<Track?>(null)
@@ -77,16 +84,33 @@ class PlaybackConnection(
     private val _currentQueue = MutableStateFlow<List<Track>>(emptyList())
     val currentQueue: StateFlow<List<Track>> = _currentQueue.asStateFlow()
 
+    // A-B Loop State
+    private val _loopPointAMs = MutableStateFlow<Long?>(null)
+    val loopPointAMs: StateFlow<Long?> = _loopPointAMs.asStateFlow()
+
+    private val _loopPointBMs = MutableStateFlow<Long?>(null)
+    val loopPointBMs: StateFlow<Long?> = _loopPointBMs.asStateFlow()
+
+    // Track Resume Feedback State
+    private val _resumedFromMs = MutableStateFlow<Long?>(null)
+    val resumedFromMs: StateFlow<Long?> = _resumedFromMs.asStateFlow()
+
     private val _sleepTimerMinutesLeft = MutableStateFlow(0)
     val sleepTimerMinutesLeft: StateFlow<Int> = _sleepTimerMinutesLeft.asStateFlow()
 
     private var sleepTimerJob: Job? = null
     private var lastLoggedTrackId: Long? = null
+    private var lastAbObservedTrackId: Long? = null
+    private var lastAbLoopSeekRealtimeMs: Long = 0L
+    private var lastResumePersistRealtimeMs: Long = 0L
+    private var hasAttemptedSessionRestore: Boolean = false
 
     init {
         controllerWrapper.connect()
         observeMediaController()
         observeCrossfadeEnvelope()
+        observeAbLoop()
+        observePlaybackResumePersistence()
     }
 
     private fun observeMediaController() {
@@ -174,6 +198,173 @@ class PlaybackConnection(
         val fadeSeconds: Int
     )
 
+    private fun observeAbLoop() {
+        scope.launch {
+            _currentTrack.collect { track ->
+                val newId = track?.id
+                if (newId != lastAbObservedTrackId) {
+                    lastAbObservedTrackId = newId
+                    _loopPointAMs.value = null
+                    _loopPointBMs.value = null
+                }
+            }
+        }
+
+        scope.launch {
+            combine(
+                controllerWrapper.isPlaying,
+                controllerWrapper.playbackPosition,
+                _loopPointAMs,
+                _loopPointBMs
+            ) { playing, pos, pointA, pointB ->
+                AbLoopSnapshot(playing, pos, pointA, pointB)
+            }.collect { snap ->
+                val pointA = snap.pointA ?: return@collect
+                val pointB = snap.pointB ?: return@collect
+                if (snap.playing && pointB > pointA + 250L && snap.position >= pointB) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastAbLoopSeekRealtimeMs >= 300L) {
+                        lastAbLoopSeekRealtimeMs = now
+                        controllerWrapper.seekTo(pointA)
+                    }
+                }
+            }
+        }
+    }
+
+    private data class AbLoopSnapshot(
+        val playing: Boolean,
+        val position: Long,
+        val pointA: Long?,
+        val pointB: Long?
+    )
+
+    private fun observePlaybackResumePersistence() {
+        scope.launch {
+            combine(
+                controllerWrapper.isPlaying,
+                controllerWrapper.playbackPosition,
+                controllerWrapper.playbackDuration,
+                _currentTrack,
+                isResumePlaybackEnabled
+            ) { playing, pos, dur, track, enabled ->
+                ResumePersistSnapshot(playing, pos, dur, track, enabled)
+            }.collect { snap ->
+                val track = snap.track ?: return@collect
+                if (!snap.enabled) return@collect
+
+                val now = android.os.SystemClock.elapsedRealtime()
+                val shouldPersist = !snap.playing || (now - lastResumePersistRealtimeMs >= 2_500L)
+                if (shouldPersist) {
+                    lastResumePersistRealtimeMs = now
+                    val effectiveDuration = if (snap.duration > 0L) snap.duration else track.duration
+                    playerPreferences.saveLastSession(
+                        trackId = track.id,
+                        positionMs = snap.position,
+                        queueTrackIds = _currentQueue.value.map { it.id }
+                    )
+                    if (effectiveDuration >= LONG_TRACK_RESUME_THRESHOLD_MS || snap.position >= 5_000L) {
+                        playerPreferences.saveTrackResumePosition(track.id, snap.position, effectiveDuration)
+                    }
+                }
+            }
+        }
+    }
+
+    private data class ResumePersistSnapshot(
+        val playing: Boolean,
+        val position: Long,
+        val duration: Long,
+        val track: Track?,
+        val enabled: Boolean
+    )
+
+    fun setResumePlaybackEnabled(enabled: Boolean) {
+        scope.launch {
+            playerPreferences.setResumePlaybackEnabled(enabled)
+            if (!enabled) {
+                _resumedFromMs.value = null
+            }
+        }
+    }
+
+    fun restoreLastSessionIfIdle(libraryTracks: List<Track>) {
+        if (hasAttemptedSessionRestore || libraryTracks.isEmpty()) return
+        if (_currentTrack.value != null || controllerWrapper.isPlaying.value) {
+            hasAttemptedSessionRestore = true
+            return
+        }
+        hasAttemptedSessionRestore = true
+
+        scope.launch {
+            if (!playerPreferences.isResumePlaybackEnabled.first()) return@launch
+            val lastTrackId = playerPreferences.lastPlayedTrackId.first()
+            if (lastTrackId <= 0L) return@launch
+
+            val trackMap = libraryTracks.associateBy { it.id }
+            val lastTrack = trackMap[lastTrackId] ?: return@launch
+            val savedQueueIds = playerPreferences.lastQueueTrackIds.first()
+            val restoredQueue = savedQueueIds.mapNotNull { trackMap[it] }
+                .ifEmpty { libraryTracks }
+            val startIndex = restoredQueue.indexOfFirst { it.id == lastTrack.id }.coerceAtLeast(0)
+            val savedPosition = playerPreferences.lastPlayedPositionMs.first()
+                .coerceIn(0L, (lastTrack.duration - 2_000L).coerceAtLeast(0L))
+
+            _currentQueue.value = restoredQueue
+            _currentTrack.value = lastTrack
+            _resumedFromMs.value = if (savedPosition >= 5_000L) savedPosition else null
+
+            controllerWrapper.setPlaylistAndPrepare(
+                mediaItems = restoredQueue.map { it.toMediaItem() },
+                startIndex = startIndex,
+                startPositionMs = savedPosition
+            )
+            PulseWidgetProvider.updateAllWidgets(context)
+        }
+    }
+
+    fun setLoopPointA(positionMs: Long = playbackPosition.value) {
+        val clamped = positionMs.coerceAtLeast(0L)
+        _loopPointAMs.value = clamped
+        val currentB = _loopPointBMs.value
+        if (currentB != null && currentB <= clamped + 500L) {
+            _loopPointBMs.value = null
+        }
+    }
+
+    fun setLoopPointB(positionMs: Long = playbackPosition.value) {
+        val clamped = positionMs.coerceAtLeast(0L)
+        val currentA = _loopPointAMs.value
+        if (currentA == null) {
+            _loopPointAMs.value = 0L
+            if (clamped > 500L) {
+                _loopPointBMs.value = clamped
+            }
+        } else if (clamped > currentA + 500L) {
+            _loopPointBMs.value = clamped
+            seekTo(currentA)
+        } else {
+            // If B is tapped earlier than A, swap A and B cleanly
+            _loopPointAMs.value = clamped
+            _loopPointBMs.value = currentA
+            seekTo(clamped)
+        }
+    }
+
+    fun clearAbLoop() {
+        _loopPointAMs.value = null
+        _loopPointBMs.value = null
+    }
+
+    fun restartCurrentTrack() {
+        val curr = _currentTrack.value ?: return
+        _resumedFromMs.value = null
+        seekTo(0L)
+        scope.launch {
+            playerPreferences.clearTrackResumePosition(curr.id)
+        }
+    }
+
     fun setCrossfadeEnabled(enabled: Boolean) {
         scope.launch {
             playerPreferences.setCrossfadeEnabled(enabled)
@@ -212,18 +403,46 @@ class PlaybackConnection(
         PulseWidgetProvider.updateAllWidgets(context)
     }
 
-    fun playTrack(track: Track, newQueue: List<Track> = listOf(track)) {
+    fun updateTrackArtwork(trackId: Long, albumArtUri: String?) {
+        val curr = _currentTrack.value
+        if (curr != null && curr.id == trackId) {
+            _currentTrack.value = curr.copy(albumArtUri = albumArtUri)
+        }
+        _currentQueue.value = _currentQueue.value.map {
+            if (it.id == trackId) it.copy(albumArtUri = albumArtUri) else it
+        }
+        PulseWidgetProvider.updateAllWidgets(context)
+    }
+
+    fun playTrack(
+        track: Track,
+        newQueue: List<Track> = listOf(track),
+        forceFromStart: Boolean = false
+    ) {
         _currentQueue.value = newQueue
         _currentTrack.value = track
         lastLoggedTrackId = null
+        hasAttemptedSessionRestore = true
+
+        val savedPos = if (!forceFromStart && isResumePlaybackEnabled.value && track.duration >= LONG_TRACK_RESUME_THRESHOLD_MS) {
+            val pos = trackResumePositions.value[track.id] ?: 0L
+            if (pos >= 5_000L && pos < track.duration - 5_000L) pos else 0L
+        } else {
+            0L
+        }
+        _resumedFromMs.value = if (savedPos > 0L) savedPos else null
 
         val index = newQueue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         controllerWrapper.setPlaylistAndPlay(
             mediaItems = newQueue.map { it.toMediaItem() },
             startIndex = index,
-            startPositionMs = 0L
+            startPositionMs = savedPos
         )
         PulseWidgetProvider.updateAllWidgets(context)
+    }
+
+    companion object {
+        const val LONG_TRACK_RESUME_THRESHOLD_MS = 5 * 60_000L
     }
 
     fun playNext(track: Track) {

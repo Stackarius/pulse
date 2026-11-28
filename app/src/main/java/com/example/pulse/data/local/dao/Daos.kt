@@ -63,6 +63,9 @@ interface TrackDao {
     @Query("UPDATE tracks SET title = :title, artist = :artist, album = :album WHERE id = :id")
     suspend fun updateTrackMetadata(id: Long, title: String, artist: String, album: String)
 
+    @Query("UPDATE tracks SET albumArtUri = :albumArtUri WHERE id = :id")
+    suspend fun updateTrackArtwork(id: Long, albumArtUri: String?)
+
     @Query("SELECT * FROM tracks WHERE lyrics IS NULL OR lyrics = ''")
     suspend fun getTracksWithMissingLyrics(): List<TrackEntity>
 

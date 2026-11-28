@@ -32,6 +32,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+import java.io.File
+
 enum class LibrarySortOption(val label: String) {
     TITLE("Title"),
     ARTIST("Artist"),
@@ -43,6 +45,13 @@ enum class LibrarySortOption(val label: String) {
 data class LibraryTarget(
     val type: String, // "ALBUM", "ARTIST", "FOLDER"
     val key: String
+)
+
+data class LibraryFolderInfo(
+    val path: String,
+    val displayName: String,
+    val trackCount: Int,
+    val isBlacklisted: Boolean
 )
 
 @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
@@ -88,29 +97,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Library Flows
-    val allTracks: StateFlow<List<Track>> = musicRepository.getAllTracks()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    // Library Filter & Folder Blacklist (Persisted)
+    val minTrackDurationSeconds: StateFlow<Int> = playerPreferences.minTrackDurationSeconds
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    val blacklistedFolders: StateFlow<Set<String>> = playerPreferences.blacklistedFolders
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    fun setMinTrackDurationSeconds(seconds: Int) {
+        viewModelScope.launch {
+            playerPreferences.setMinTrackDurationSeconds(seconds)
+        }
+    }
+
+    fun toggleBlacklistedFolder(folderPath: String) {
+        viewModelScope.launch {
+            playerPreferences.toggleBlacklistedFolder(folderPath)
+        }
+    }
+
+    fun clearBlacklistedFolders() {
+        viewModelScope.launch {
+            playerPreferences.clearBlacklistedFolders()
+        }
+    }
+
+    // Raw & Filtered Library Flows
+    private val rawAllTracks: StateFlow<List<Track>> = musicRepository.getAllTracks()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val availableLibraryFolders: StateFlow<List<LibraryFolderInfo>> = combine(
+        rawAllTracks,
+        blacklistedFolders
+    ) { tracks, blacklisted ->
+        tracks.groupBy { track -> resolveFolderPath(track.path) }
+            .map { (folderPath, folderTracks) ->
+                val name = if (folderPath == "Remote Audio") {
+                    "Remote Audio"
+                } else {
+                    File(folderPath).name.ifBlank { folderPath }
+                }
+                LibraryFolderInfo(
+                    path = folderPath,
+                    displayName = name,
+                    trackCount = folderTracks.size,
+                    isBlacklisted = isFolderBlacklisted(folderPath, blacklisted)
+                )
+            }
+            .sortedBy { it.displayName.lowercase() }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allTracks: StateFlow<List<Track>> = combine(
+        rawAllTracks,
+        minTrackDurationSeconds,
+        blacklistedFolders
+    ) { tracks, minSec, blacklisted ->
+        tracks.filter { isTrackVisible(it, minSec, blacklisted) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val sortedTracks: StateFlow<List<Track>> = combine(allTracks, sortOption) { tracks, sort ->
         applySorting(tracks, sort)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val favoriteTracks: StateFlow<List<Track>> = musicRepository.getFavoriteTracks()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val favoriteTracks: StateFlow<List<Track>> = combine(
+        musicRepository.getFavoriteTracks(),
+        minTrackDurationSeconds,
+        blacklistedFolders
+    ) { tracks, minSec, blacklisted ->
+        tracks.filter { isTrackVisible(it, minSec, blacklisted) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val sortedFavoriteTracks: StateFlow<List<Track>> = combine(favoriteTracks, sortOption) { tracks, sort ->
         applySorting(tracks, sort)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val mostPlayedTracks: StateFlow<List<Track>> = musicRepository.getMostPlayedTracks()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val mostPlayedTracks: StateFlow<List<Track>> = combine(
+        musicRepository.getMostPlayedTracks(),
+        minTrackDurationSeconds,
+        blacklistedFolders
+    ) { tracks, minSec, blacklisted ->
+        tracks.filter { isTrackVisible(it, minSec, blacklisted) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val recentlyAddedTracks: StateFlow<List<Track>> = musicRepository.getRecentlyAddedTracks()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val recentlyAddedTracks: StateFlow<List<Track>> = combine(
+        musicRepository.getRecentlyAddedTracks(),
+        minTrackDurationSeconds,
+        blacklistedFolders
+    ) { tracks, minSec, blacklisted ->
+        tracks.filter { isTrackVisible(it, minSec, blacklisted) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val recentlyPlayedTracks: StateFlow<List<Track>> = musicRepository.getRecentlyPlayedTracks(25)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val recentlyPlayedTracks: StateFlow<List<Track>> = combine(
+        musicRepository.getRecentlyPlayedTracks(25),
+        minTrackDurationSeconds,
+        blacklistedFolders
+    ) { tracks, minSec, blacklisted ->
+        tracks.filter { isTrackVisible(it, minSec, blacklisted) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val playlists: StateFlow<List<Playlist>> = musicRepository.getAllPlaylists()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -153,16 +236,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     )
 
-    val searchResults: StateFlow<List<Track>> = _searchQuery
-        .debounce(300)
-        .flatMapLatest { query ->
-            if (query.isBlank()) {
-                flowOf(emptyList())
-            } else {
-                musicRepository.searchTracks(query)
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val searchResults: StateFlow<List<Track>> = combine(
+        _searchQuery
+            .debounce(300)
+            .flatMapLatest { query ->
+                if (query.isBlank()) {
+                    flowOf(emptyList())
+                } else {
+                    musicRepository.searchTracks(query)
+                }
+            },
+        minTrackDurationSeconds,
+        blacklistedFolders
+    ) { tracks, minSec, blacklisted ->
+        tracks.filter { isTrackVisible(it, minSec, blacklisted) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // Scanner & Background Service Integration
     val scannerServiceState: StateFlow<ScannerServiceState> = BackgroundMusicScannerService.scannerState
@@ -181,6 +269,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         triggerScan()
+        viewModelScope.launch {
+            rawAllTracks.collect { tracks ->
+                if (tracks.isNotEmpty()) {
+                    playbackConnection.restoreLastSessionIfIdle(tracks)
+                }
+            }
+        }
+    }
+
+    private fun resolveFolderPath(path: String): String {
+        if (path.startsWith("http://", ignoreCase = true) || path.startsWith("https://", ignoreCase = true)) {
+            return "Remote Audio"
+        }
+        return File(path).parent ?: "Unknown Folder"
+    }
+
+    private fun isFolderBlacklisted(folderPath: String, blacklisted: Set<String>): Boolean {
+        if (blacklisted.isEmpty()) return false
+        return blacklisted.any { blocked ->
+            folderPath == blocked || folderPath.startsWith("$blocked/")
+        }
+    }
+
+    private fun isTrackVisible(track: Track, minSeconds: Int, blacklisted: Set<String>): Boolean {
+        if (minSeconds > 0 && track.duration < minSeconds * 1000L) return false
+        val folderPath = resolveFolderPath(track.path)
+        if (isFolderBlacklisted(folderPath, blacklisted)) return false
+        return true
     }
 
     private fun applySorting(tracks: List<Track>, sort: LibrarySortOption): List<Track> {
@@ -302,6 +418,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             musicRepository.updateTrackMetadata(trackId, cleanTitle, cleanArtist, cleanAlbum)
             _scanNotificationMessage.value = "Updated '$cleanTitle'."
+        }
+    }
+
+    fun updateTrackArtwork(trackId: Long, albumArtUri: String?) {
+        playbackConnection.updateTrackArtwork(trackId, albumArtUri)
+        viewModelScope.launch {
+            musicRepository.updateTrackArtwork(trackId, albumArtUri)
+            _scanNotificationMessage.value = "Updated track artwork."
         }
     }
 

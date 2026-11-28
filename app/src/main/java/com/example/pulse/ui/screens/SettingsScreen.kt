@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import com.example.pulse.service.ScannerServiceState
 import com.example.pulse.ui.components.AppleSegmentedControl
 import com.example.pulse.ui.components.EqualizerBottomSheet
+import com.example.pulse.ui.components.LibraryFilterBottomSheet
 import com.example.pulse.ui.viewmodels.MainViewModel
 import kotlin.math.roundToInt
 
@@ -64,9 +65,13 @@ fun SettingsScreen(
     val crossfadeSeconds by playbackConnection.crossfadeSeconds.collectAsState()
     val isDarkTheme by viewModel.isDarkTheme.collectAsState()
     val playtimeStats by viewModel.playtimeStats.collectAsState()
+    val isResumePlaybackEnabled by playbackConnection.isResumePlaybackEnabled.collectAsState()
+    val minDurationSeconds by viewModel.minTrackDurationSeconds.collectAsState()
+    val blacklistedFolders by viewModel.blacklistedFolders.collectAsState()
 
     var sleepValueInput by remember { mutableStateOf("") }
     var showPresetsSheet by remember { mutableStateOf(false) }
+    var showLibraryFilterSheet by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -479,6 +484,46 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Resume Playback Position", color = MaterialTheme.colorScheme.onBackground, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Restore last queue & long tracks (5m+)",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
+                Switch(
+                    checked = isResumePlaybackEnabled,
+                    onCheckedChange = { playbackConnection.setResumePlaybackEnabled(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                        checkedTrackColor = MaterialTheme.colorScheme.primary,
+                        uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        uncheckedTrackColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        uncheckedBorderColor = MaterialTheme.colorScheme.outline
+                    ),
+                    modifier = Modifier.testTag("settings_resume_playback_switch")
+                )
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+
+            val durationSummary = if (minDurationSeconds > 0) "Min ${minDurationSeconds}s" else "All lengths"
+            val folderSummary = if (blacklistedFolders.isNotEmpty()) "${blacklistedFolders.size} excluded" else "All folders"
+            SettingsLinkRow(
+                title = "Library Filters",
+                subtitle = "$durationSummary · $folderSummary",
+                onClick = { showLibraryFilterSheet = true },
+                modifier = Modifier.testTag("settings_library_filters_row")
+            )
         }
 
         // Hands-Free Voice Assistant
@@ -569,6 +614,13 @@ fun SettingsScreen(
         EqualizerBottomSheet(
             playbackConnection = playbackConnection,
             onDismiss = { showPresetsSheet = false }
+        )
+    }
+
+    if (showLibraryFilterSheet) {
+        LibraryFilterBottomSheet(
+            viewModel = viewModel,
+            onDismiss = { showLibraryFilterSheet = false }
         )
     }
 }

@@ -32,11 +32,12 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.filled.Sort
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.pulse.domain.model.Track
 import com.example.pulse.ui.components.AppleSegmentedControl
+import com.example.pulse.ui.components.LibraryFilterBottomSheet
 import com.example.pulse.ui.viewmodels.LibrarySortOption
 import com.example.pulse.ui.viewmodels.MainViewModel
 import java.io.File
@@ -87,6 +89,8 @@ fun LibraryScreen(
     val sortOption by viewModel.sortOption.collectAsState()
     val playlists by viewModel.playlists.collectAsState()
     val pendingTarget by viewModel.pendingLibraryTarget.collectAsState()
+    val minDurationSeconds by viewModel.minTrackDurationSeconds.collectAsState()
+    val blacklistedFolders by viewModel.blacklistedFolders.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     val tabs = remember { listOf("Songs", "Favs", "Albums", "Artists", "Folders") }
@@ -98,6 +102,7 @@ fun LibraryScreen(
     var isMultiSelectMode by remember { mutableStateOf(false) }
     var selectedTrackIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var showBatchPlaylistDialog by remember { mutableStateOf(false) }
+    var showFilterSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(pendingTarget) {
         pendingTarget?.let { target ->
@@ -160,29 +165,65 @@ fun LibraryScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
 
-                if (selectedTab == 0 || selectedTab == 1) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val activeFilterCount = (if (minDurationSeconds > 0) 1 else 0) + blacklistedFolders.size
                     Surface(
                         shape = CircleShape,
-                        color = if (isMultiSelectMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        color = if (activeFilterCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
                         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier
-                            .clickable {
-                                if (isMultiSelectMode) {
-                                    isMultiSelectMode = false
-                                    selectedTrackIds = emptySet()
-                                } else {
-                                    isMultiSelectMode = true
-                                }
-                            }
-                            .testTag("library_multi_select_toggle")
+                            .heightIn(min = 40.dp)
+                            .clickable { showFilterSheet = true }
+                            .testTag("library_filter_button")
                     ) {
-                        Text(
-                            text = if (isMultiSelectMode) "Done" else "Select",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isMultiSelectMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FilterList,
+                                contentDescription = "Library Filters",
+                                tint = if (activeFilterCount > 0) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (activeFilterCount > 0) "Filter ($activeFilterCount)" else "Filter",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (activeFilterCount > 0) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onBackground
+                            )
+                        }
+                    }
+
+                    if (selectedTab == 0 || selectedTab == 1) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isMultiSelectMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .heightIn(min = 40.dp)
+                                .clickable {
+                                    if (isMultiSelectMode) {
+                                        isMultiSelectMode = false
+                                        selectedTrackIds = emptySet()
+                                    } else {
+                                        isMultiSelectMode = true
+                                    }
+                                }
+                                .testTag("library_multi_select_toggle")
+                        ) {
+                            Text(
+                                text = if (isMultiSelectMode) "Done" else "Select",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isMultiSelectMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -266,6 +307,7 @@ fun LibraryScreen(
                     val folderLabel = remember(folderGroup, selectedFolder) {
                         folderGroup.firstOrNull()?.let { extractFolderKeyAndLabel(it.path).second } ?: "Folder"
                     }
+                    val currentFolderKey = selectedFolder ?: ""
                     LibraryCollectionDetail(
                         title = folderLabel,
                         subtitle = "${folderGroup.size} tracks",
@@ -283,7 +325,14 @@ fun LibraryScreen(
                         },
                         onTrackSelect = onTrackSelect,
                         onFavToggle = { viewModel.toggleFavorite(it) },
-                        onMoreClick = { viewModel.openTrackMenu(it) }
+                        onMoreClick = { viewModel.openTrackMenu(it) },
+                        onExcludeFolder = if (currentFolderKey.isNotBlank() && currentFolderKey != "stream://remote") {
+                            {
+                                viewModel.toggleBlacklistedFolder(currentFolderKey)
+                                selectedFolder = null
+                                viewModel.notifyMessage("Excluded '$folderLabel' from library.")
+                            }
+                        } else null
                     )
                 }
                 selectedTab == 0 || selectedTab == 1 -> {
@@ -349,6 +398,13 @@ fun LibraryScreen(
                 )
             }
         }
+    }
+
+    if (showFilterSheet) {
+        LibraryFilterBottomSheet(
+            viewModel = viewModel,
+            onDismiss = { showFilterSheet = false }
+        )
     }
 
     if (showBatchPlaylistDialog) {
@@ -919,7 +975,8 @@ private fun LibraryCollectionDetail(
     onShuffleAll: () -> Unit,
     onTrackSelect: (Track, List<Track>) -> Unit,
     onFavToggle: (Track) -> Unit,
-    onMoreClick: (Track) -> Unit
+    onMoreClick: (Track) -> Unit,
+    onExcludeFolder: (() -> Unit)? = null
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -969,6 +1026,20 @@ private fun LibraryCollectionDetail(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            if (onExcludeFolder != null) {
+                IconButton(
+                    onClick = onExcludeFolder,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("exclude_folder_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.VisibilityOff,
+                        contentDescription = "Exclude Folder",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 

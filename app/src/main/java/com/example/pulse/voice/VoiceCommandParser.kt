@@ -4,13 +4,92 @@ import androidx.media3.common.Player
 import com.example.pulse.domain.model.Playlist
 import com.example.pulse.domain.model.Track
 import java.util.Locale
-import java.util.regex.Pattern
+import kotlin.math.max
+import kotlin.math.min
 
 object VoiceCommandParser {
 
     /**
+     * Evaluates N-best speech recognition hypotheses and picks the best matching command.
+     * Prefers candidates that resolve to an actionable command or match actual items in the library.
+     */
+    fun parseBestCandidate(
+        candidates: List<String>,
+        tracks: List<Track> = emptyList(),
+        playlists: List<Playlist> = emptyList()
+    ): Pair<String, VoiceCommand> {
+        val nonBlank = candidates.map { it.trim() }.filter { it.isNotBlank() }
+        if (nonBlank.isEmpty()) return "" to VoiceCommand.Unknown("")
+
+        var bestCandidate = nonBlank.first()
+        var bestCommand = parse(bestCandidate, tracks, playlists)
+        var bestScore = scoreParsedCommand(bestCandidate, bestCommand, tracks, playlists)
+
+        for (i in 1 until nonBlank.size) {
+            val candidate = nonBlank[i]
+            val parsed = parse(candidate, tracks, playlists)
+            // Slight rank penalty for lower-ranked STT hypotheses so ties keep top hypothesis
+            val score = scoreParsedCommand(candidate, parsed, tracks, playlists) - (i * 0.02)
+            if (score > bestScore) {
+                bestScore = score
+                bestCandidate = candidate
+                bestCommand = parsed
+            }
+        }
+
+        return bestCandidate to bestCommand
+    }
+
+    private fun scoreParsedCommand(
+        rawCandidate: String,
+        command: VoiceCommand,
+        tracks: List<Track>,
+        playlists: List<Playlist>
+    ): Double {
+        val cleanQuery = normalizeTranscript(rawCandidate)
+            .replace(Regex("^(?:play the song called|play song called|play the track called|play the song|play song|play the track|play track|play songs by|play music by|play tracks by|play artist|play the album|play album|play my playlist|play the playlist|play playlist|listen to the song|listen to song|listen to|put on|play me|play)\\s+"), "")
+            .trim()
+        return when (command) {
+            is VoiceCommand.Unknown -> 0.0
+            is VoiceCommand.PlayTrack -> {
+                val match = findBestTrackMatchWithScore(command.trackQuery, tracks)
+                if (match != null) {
+                    val rawQuality = scoreTextMatch(cleanQuery.ifBlank { command.trackQuery }, match.first.title)
+                    1.5 + rawQuality
+                } else 0.8
+            }
+            is VoiceCommand.PlayArtist -> {
+                val match = findBestArtistMatchWithScore(command.artistName, tracks)
+                if (match != null) {
+                    val rawQuality = scoreTextMatch(cleanQuery.ifBlank { command.artistName }, match.first)
+                    1.5 + rawQuality
+                } else 0.8
+            }
+            is VoiceCommand.PlayAlbum -> {
+                val match = findBestAlbumMatchWithScore(command.albumName, tracks)
+                if (match != null) {
+                    val rawQuality = scoreTextMatch(cleanQuery.ifBlank { command.albumName }, match.first)
+                    1.5 + rawQuality
+                } else 0.8
+            }
+            is VoiceCommand.PlayPlaylist -> {
+                if (command.playlistName.equals("Favorites", ignoreCase = true)) {
+                    2.5
+                } else {
+                    val match = findBestPlaylistMatchWithScore(command.playlistName, playlists)
+                    if (match != null) {
+                        val rawQuality = scoreTextMatch(cleanQuery.ifBlank { command.playlistName }, match.first.name)
+                        1.5 + rawQuality
+                    } else 0.8
+                }
+            }
+            else -> 1.5
+        }
+    }
+
+    /**
      * Parses raw spoken transcript into a structured [VoiceCommand].
-     * Matches keywords, parameters (time, artist, track, mode) and uses fuzzy library matchers.
+     * Matches keywords, parameters (time, artist, track, mode) and uses fuzzy/phonetic library matchers.
      */
     fun parse(
         spokenText: String,
@@ -22,8 +101,10 @@ object VoiceCommandParser {
             return VoiceCommand.Unknown(raw)
         }
 
-        // Clean text: lowercase, remove leading conversational noise ("hey pulse", "please", "can you", etc.)
-        val clean = cleanInput(raw)
+        val clean = normalizeTranscript(raw)
+        if (clean.isBlank()) {
+            return VoiceCommand.Unknown(raw)
+        }
 
         // 1. Playback Transport Controls
         if (isPauseCommand(clean)) return VoiceCommand.Pause
@@ -36,144 +117,207 @@ object VoiceCommandParser {
         if (isWhatIsPlayingCommand(clean)) return VoiceCommand.WhatIsPlaying
 
         // 3. Seeking & Fast Forward / Rewind
-        val seekRelative = parseSeekRelative(clean)
-        if (seekRelative != null) return seekRelative
-
-        val seekTo = parseSeekTo(clean)
-        if (seekTo != null) return seekTo
+        parseSeekRelative(clean)?.let { return it }
+        parseSeekTo(clean)?.let { return it }
 
         // 4. Favorites & Library Actions
         if (isLikeCommand(clean)) return VoiceCommand.FavoriteCurrent(true)
         if (isUnlikeCommand(clean)) return VoiceCommand.FavoriteCurrent(false)
 
         // 5. Sleep Timer Commands
-        val sleepTimer = parseSleepTimer(clean)
-        if (sleepTimer != null) return sleepTimer
+        parseSleepTimer(clean)?.let { return it }
         if (isCancelSleepTimerCommand(clean)) return VoiceCommand.CancelSleepTimer
 
         // 6. Queue & Mode Settings (Shuffle, Repeat, Speed)
-        val shuffle = parseShuffle(clean)
-        if (shuffle != null) return shuffle
-
-        val repeat = parseRepeat(clean)
-        if (repeat != null) return repeat
-
-        val speed = parseSpeed(clean)
-        if (speed != null) return speed
+        parseShuffle(clean)?.let { return it }
+        parseRepeat(clean)?.let { return it }
+        parseSpeed(clean)?.let { return it }
 
         // 7. Audio DSP & Equalizer FX
-        val bassBoost = parseBassBoost(clean)
-        if (bassBoost != null) return bassBoost
-
-        val eqPreset = parseEqualizerPreset(clean)
-        if (eqPreset != null) return eqPreset
-
+        parseBassBoost(clean)?.let { return it }
+        parseEqualizerPreset(clean)?.let { return it }
         if (isToggleEqOn(clean)) return VoiceCommand.ToggleEqualizer(true)
         if (isToggleEqOff(clean)) return VoiceCommand.ToggleEqualizer(false)
 
         // 8. Navigation Shortcuts
-        val nav = parseNavigation(clean)
-        if (nav != null) return nav
+        parseNavigation(clean)?.let { return it }
 
-        // 9. Targeted Library Playback: Play songs by [Artist], Play album [Album], Play playlist [Playlist]
-        val artistPlay = parsePlayArtist(clean, tracks)
-        if (artistPlay != null) return artistPlay
+        // 9. Explicit Targeted Library Playback: Play songs by [Artist], Play album [Album], Play playlist [Playlist]
+        parsePlayArtist(clean, tracks)?.let { return it }
+        parsePlayAlbum(clean, tracks)?.let { return it }
+        parsePlayPlaylist(clean, playlists)?.let { return it }
 
-        val albumPlay = parsePlayAlbum(clean, tracks)
-        if (albumPlay != null) return albumPlay
+        // 10. Direct "Play [Query]" or "Listen to [Query]" with smart Track/Artist/Album/Playlist fallback
+        parsePlayMedia(clean, tracks, playlists)?.let { return it }
 
-        val playlistPlay = parsePlayPlaylist(clean, playlists)
-        if (playlistPlay != null) return playlistPlay
+        // 11. Search
+        parseSearch(clean)?.let { return it }
 
-        // 10. Direct "Play [Song]" or "Search [Query]"
-        val playTrack = parsePlayTrack(clean, tracks)
-        if (playTrack != null) return playTrack
-
-        val search = parseSearch(clean)
-        if (search != null) return search
-
-        // If the query starts with nothing specific but matches a local song title closely, treat as PlayTrack
-        val directSongMatch = findBestTrackMatch(clean, tracks)
-        if (directSongMatch != null) {
-            return VoiceCommand.PlayTrack(directSongMatch.title)
-        }
+        // 12. Direct utterance matching a library track, artist, album, or playlist without "play"
+        findSmartLibraryFallback(clean, tracks, playlists)?.let { return it }
 
         return VoiceCommand.Unknown(raw)
     }
 
-    private fun cleanInput(input: String): String {
+    internal fun normalizeTranscript(input: String): String {
         var text = input.lowercase(Locale.getDefault())
-            .replace(Regex("[.,?!;:'\"]"), "")
+            .replace("’", "'")
+            .replace("what's", "what is")
+            .replace("who's", "who is")
+            .replace("let's", "let us")
+            .replace("i'm", "i am")
+            .replace("don't", "do not")
+            .replace("can't", "can not")
+            .replace("it's", "it is")
+            .replace("equaliser", "equalizer")
+            .replace("favourite", "favorite")
+            .replace("favourites", "favorites")
+            .replace(Regex("\\bbase boost\\b"), "bass boost")
+            .replace(Regex("[.,?!;:\"'()]"), " ")
+            .replace(Regex("\\s+"), " ")
             .trim()
 
-        val prefixesToRemove = listOf(
-            "hey pulse", "pulse", "ok pulse", "okay pulse",
-            "please", "can you", "could you", "would you",
-            "i want to listen to", "i want to hear", "let's listen to",
-            "play me", "put on", "turn on", "start playing", "play"
-        )
+        // Common speech-to-text misrecognition for "pause"
+        if (text in setOf("paws", "pos", "paus", "paws music", "paws playback", "paws song")) {
+            text = text.replaceFirst(Regex("^(paws|pos|paus)\\b"), "pause")
+        }
 
-        // Note: We keep track of the stripped prefix context when needed,
-        // but for keyword matching we trim greeting fillers
-        val greetingPrefixes = listOf("hey pulse", "ok pulse", "okay pulse", "pulse", "please", "can you", "could you")
-        for (prefix in greetingPrefixes) {
-            if (text.startsWith("$prefix ")) {
-                text = text.removePrefix("$prefix ").trim()
+        // Strip iterative conversational prefixes/fillers
+        val greetingPrefixes = listOf(
+            "hey pulse", "ok pulse", "okay pulse", "pulse",
+            "please", "can you", "could you", "would you",
+            "will you", "go ahead and", "just", "hey", "ok", "okay", "um", "uh"
+        )
+        var changed = true
+        while (changed) {
+            changed = false
+            for (prefix in greetingPrefixes) {
+                if (text.startsWith("$prefix ")) {
+                    text = text.removePrefix("$prefix ").trim()
+                    changed = true
+                }
             }
         }
-        return text
+
+        return normalizeSpokenNumbers(text)
+    }
+
+    internal fun normalizeSpokenNumbers(text: String): String {
+        var result = text
+            .replace(Regex("\\bhalf an hour\\b"), "30 minutes")
+            .replace(Regex("\\bhalf a minute\\b"), "30 seconds")
+            .replace(Regex("\\ba couple(?: of)? (minutes|mins|seconds|secs)\\b"), "2 $1")
+            .replace(Regex("\\ba (minute|min|second|sec|hour)\\b"), "1 $1")
+            .replace(Regex("\\ban (hour)\\b"), "1 $1")
+
+        // Handle "one point five" / "one point two five" for playback speed
+        val decimalRegex = Regex("\\b(zero|one|two)\\s+point\\s+(zero|one|two|three|four|five|six|seven|eight|nine)(?:\\s+(zero|one|two|three|four|five|six|seven|eight|nine))?\\b")
+        result = decimalRegex.replace(result) { match ->
+            val whole = WORD_TO_DIGIT[match.groupValues[1]] ?: 1
+            val d1 = WORD_TO_DIGIT[match.groupValues[2]] ?: 0
+            val d2 = match.groupValues[3].takeIf { it.isNotBlank() }?.let { WORD_TO_DIGIT[it] }
+            if (d2 != null) "$whole.$d1$d2" else "$whole.$d1"
+        }
+
+        // Handle compound tens + ones e.g. "twenty five" -> "25", "forty-five" -> "45"
+        val compoundRegex = Regex("\\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[-\\s]+(one|two|three|four|five|six|seven|eight|nine)\\b")
+        result = compoundRegex.replace(result) { match ->
+            val tens = WORD_TO_NUM[match.groupValues[1]] ?: 0
+            val ones = WORD_TO_DIGIT[match.groupValues[2]] ?: 0
+            (tens + ones).toString()
+        }
+
+        // Handle standalone number words in numeric command contexts or standalone
+        val singleWordRegex = Regex("\\b(${WORD_TO_NUM.keys.joinToString("|")})\\b")
+        // Avoid converting "one" inside song titles unless used in numeric/repeat/timer/seek/speed context
+        val hasNumericCommandContext = listOf(
+            "second", "sec", "minute", "min", "hour", "repeat", "loop",
+            "seek", "jump", "forward", "rewind", "sleep", "speed", "timer", "by"
+        ).any { result.contains(it) }
+
+        if (hasNumericCommandContext) {
+            result = singleWordRegex.replace(result) { match ->
+                WORD_TO_NUM[match.value]?.toString() ?: match.value
+            }
+        }
+
+        return result
     }
 
     private fun isPauseCommand(text: String): Boolean {
-        return text in listOf("pause", "pause music", "pause playback", "stop", "stop music", "stop playback", "quiet", "silence", "freeze", "hold on") ||
-                text.startsWith("pause") || text.startsWith("stop playing")
+        return text in listOf(
+            "pause", "pause music", "pause playback", "pause song", "pause track",
+            "pause the music", "pause the song", "stop", "stop music", "stop playback",
+            "stop the music", "quiet", "silence", "freeze", "hold on"
+        ) || text.startsWith("pause ") || text.startsWith("stop playing")
     }
 
     private fun isResumeCommand(text: String): Boolean {
-        return text in listOf("play", "resume", "continue", "resume music", "resume playback", "start music", "unpause", "keep playing")
+        return text in listOf(
+            "play", "resume", "continue", "resume music", "resume playback",
+            "resume the music", "start music", "start the music", "start playing",
+            "unpause", "keep playing", "play music", "play again"
+        )
     }
 
     private fun isNextCommand(text: String): Boolean {
-        return text in listOf("next", "skip", "next song", "next track", "skip song", "skip track", "forward track", "skip this") ||
-                text.startsWith("skip to next") || text.startsWith("next track")
+        return text in listOf(
+            "next", "skip", "next song", "next track", "next one", "skip song",
+            "skip track", "skip this", "skip this song", "skip this track",
+            "forward track", "play next", "play next song", "play the next song",
+            "skip to next", "skip to the next song"
+        ) || text.startsWith("skip to next") || text.startsWith("next track") || text.startsWith("next song")
     }
 
     private fun isPreviousCommand(text: String): Boolean {
-        return text in listOf("previous", "prev", "previous song", "previous track", "last song", "last track", "back", "go back", "replay", "restart song", "start over") ||
-                text.startsWith("go back to previous")
+        return text in listOf(
+            "previous", "prev", "previous song", "previous track", "previous one",
+            "last song", "last track", "back", "go back", "replay", "restart",
+            "restart song", "restart track", "start over", "play previous",
+            "play previous song", "play the last song", "back a song", "back a track"
+        ) || text.startsWith("go back to previous")
     }
 
     private fun isRandomCommand(text: String): Boolean {
-        return text in listOf("play random", "play random song", "play something", "surprise me", "shuffle play", "play anything", "random music") ||
-                text.startsWith("play random") || text.startsWith("surprise me")
+        return text in listOf(
+            "play random", "play a random song", "play random song", "play random music",
+            "play something", "play something random", "surprise me", "shuffle play",
+            "play anything", "random music", "random song"
+        ) || text.startsWith("play random") || text.startsWith("surprise me")
     }
 
     private fun isWhatIsPlayingCommand(text: String): Boolean {
-        return text in listOf("what song is this", "what is playing", "what is this song", "who is singing", "current track", "what track is this", "song info", "what's playing", "current song") ||
-                text.contains("what song") || text.contains("who is this") || text.contains("what's playing")
+        return text in listOf(
+            "what song is this", "what is playing", "what is this song", "who is singing",
+            "who sings this", "who is the artist", "current track", "what track is this",
+            "song info", "current song", "name of this song", "what song is playing"
+        ) || text.contains("what song") || text.contains("who is this") ||
+            text.contains("what is playing") || text.contains("who sings this")
     }
 
     private fun parseSeekRelative(text: String): VoiceCommand.SeekRelative? {
-        val forwardRegex = Regex("(?:fast forward|forward|skip ahead|jump ahead|advance)\\s+(?:by\\s+)?(\\d+)\\s*(?:seconds|sec|s)?")
-        forwardRegex.find(text)?.let {
-            val seconds = it.groupValues[1].toIntOrNull() ?: 15
-            return VoiceCommand.SeekRelative(seconds)
+        val forwardRegex = Regex("(?:fast forward|forward|skip ahead|jump ahead|advance|skip forward)\\s+(?:by\\s+)?(\\d+)\\s*(?:seconds|second|secs|sec|s|minutes|minute|mins|min|m)?")
+        forwardRegex.find(text)?.let { match ->
+            val value = match.groupValues[1].toIntOrNull() ?: 15
+            val isMinutes = match.value.contains("min")
+            return VoiceCommand.SeekRelative(if (isMinutes) value * 60 else value)
         }
 
-        val rewindRegex = Regex("(?:rewind|go back|skip back|step back|jump back)\\s+(?:by\\s+)?(\\d+)\\s*(?:seconds|sec|s)?")
-        rewindRegex.find(text)?.let {
-            val seconds = it.groupValues[1].toIntOrNull() ?: 15
-            return VoiceCommand.SeekRelative(-seconds)
+        val rewindRegex = Regex("(?:rewind|go back|skip back|step back|jump back|back)\\s+(?:by\\s+)?(\\d+)\\s*(?:seconds|second|secs|sec|s|minutes|minute|mins|min|m)?")
+        rewindRegex.find(text)?.let { match ->
+            val value = match.groupValues[1].toIntOrNull() ?: 15
+            val isMinutes = match.value.contains("min")
+            return VoiceCommand.SeekRelative(-(if (isMinutes) value * 60 else value))
         }
 
-        if (text.contains("fast forward")) return VoiceCommand.SeekRelative(15)
-        if (text.contains("rewind")) return VoiceCommand.SeekRelative(-15)
+        if (text.contains("fast forward") || text == "skip ahead") return VoiceCommand.SeekRelative(15)
+        if (text.contains("rewind") || text == "skip back") return VoiceCommand.SeekRelative(-15)
 
         return null
     }
 
     private fun parseSeekTo(text: String): VoiceCommand.SeekTo? {
-        val timeRegex = Regex("(?:seek to|jump to|go to|skip to)\\s+(\\d+)(?::(\\d+)|\\s*(?:minutes|min|m)(?:\\s*(\\d+)\\s*(?:seconds|sec|s))?)")
+        val timeRegex = Regex("(?:seek to|jump to|go to|skip to)\\s+(\\d+)(?:\\s*:\\s*(\\d+)|\\s*(?:minutes|minute|mins|min|m)(?:\\s*(?:and\\s*)?(\\d+)\\s*(?:seconds|second|secs|sec|s))?)")
         timeRegex.find(text)?.let { match ->
             val minStr = match.groupValues[1]
             val secStr = if (match.groupValues[2].isNotBlank()) match.groupValues[2] else match.groupValues[3]
@@ -185,35 +329,53 @@ object VoiceCommandParser {
     }
 
     private fun isLikeCommand(text: String): Boolean {
-        return text in listOf("like this", "like this song", "add to favorites", "favorite this", "favorite this song", "i like this song", "save to favorites", "i love this") ||
-                text.startsWith("add to favorite") || text.startsWith("like this")
+        return text in listOf(
+            "like this", "like this song", "like this track", "add to favorites",
+            "add this to favorites", "favorite this", "favorite this song",
+            "i like this song", "save to favorites", "i love this", "heart this", "thumbs up"
+        ) || text.startsWith("add to favorite") || text.startsWith("add this to favorite") ||
+            text.startsWith("like this")
     }
 
     private fun isUnlikeCommand(text: String): Boolean {
-        return text in listOf("unlike", "unlike this song", "remove from favorites", "unfavorite", "unfavorite this song", "dislike this") ||
-                text.startsWith("remove from favorite") || text.startsWith("unlike")
+        return text in listOf(
+            "unlike", "unlike this", "unlike this song", "remove from favorites",
+            "remove this from favorites", "unfavorite", "unfavorite this song", "dislike this"
+        ) || text.startsWith("remove from favorite") || text.startsWith("remove this from favorite") ||
+            text.startsWith("unlike")
     }
 
     private fun parseSleepTimer(text: String): VoiceCommand.SetSleepTimer? {
-        val timerRegex = Regex("(?:sleep timer|sleep in|stop playing in|turn off in|stop in)\\s+(\\d+)\\s*(?:minutes|mins|min|m|hours|hour|h)?")
+        val timerRegex = Regex("(?:set\\s+(?:a\\s+)?sleep timer(?:\\s+for)?|sleep timer(?:\\s+for)?|sleep in|stop playing in|turn off in|stop in)\\s+(\\d+)\\s*(?:minutes|minute|mins|min|m|hours|hour|hrs|hr|h)?")
         timerRegex.find(text)?.let { match ->
             val num = match.groupValues[1].toIntOrNull() ?: 15
-            val isHour = text.contains("hour") || text.contains("hours") || text.contains(" h")
+            val isHour = match.value.contains("hour") || Regex("\\b\\d+\\s*(?:hrs|hr|h)\\b").containsMatchIn(match.value)
             val totalMinutes = if (isHour) num * 60 else num
-            return VoiceCommand.SetSleepTimer(totalMinutes)
+            return VoiceCommand.SetSleepTimer(totalMinutes.coerceAtLeast(1))
         }
         return null
     }
 
     private fun isCancelSleepTimerCommand(text: String): Boolean {
-        return text in listOf("cancel sleep timer", "stop sleep timer", "turn off sleep timer", "disable sleep timer")
+        return text in listOf(
+            "cancel sleep timer", "stop sleep timer", "turn off sleep timer",
+            "disable sleep timer", "clear sleep timer", "cancel the sleep timer"
+        )
     }
 
     private fun parseShuffle(text: String): VoiceCommand.SetShuffle? {
-        if (text in listOf("shuffle on", "turn on shuffle", "enable shuffle", "shuffle songs", "start shuffle")) {
+        if (text in listOf(
+                "shuffle on", "turn on shuffle", "turn shuffle on", "enable shuffle",
+                "shuffle songs", "start shuffle", "shuffle mode on"
+            )
+        ) {
             return VoiceCommand.SetShuffle(true)
         }
-        if (text in listOf("shuffle off", "turn off shuffle", "disable shuffle", "stop shuffle")) {
+        if (text in listOf(
+                "shuffle off", "turn off shuffle", "turn shuffle off", "disable shuffle",
+                "stop shuffle", "shuffle mode off"
+            )
+        ) {
             return VoiceCommand.SetShuffle(false)
         }
         if (text in listOf("toggle shuffle", "shuffle")) {
@@ -223,27 +385,35 @@ object VoiceCommandParser {
     }
 
     private fun parseRepeat(text: String): VoiceCommand.SetRepeat? {
-        if (text.contains("repeat one") || text.contains("repeat this song") || text.contains("loop this song") || text.contains("loop track")) {
+        if (text.contains("repeat 1") || text.contains("repeat one") || text.contains("repeat this song") ||
+            text.contains("loop this song") || text.contains("loop track") || text.contains("loop 1")
+        ) {
             return VoiceCommand.SetRepeat(Player.REPEAT_MODE_ONE)
         }
-        if (text.contains("repeat all") || text.contains("repeat playlist") || text.contains("loop all")) {
+        if (text.contains("repeat all") || text.contains("repeat playlist") || text.contains("loop all") ||
+            text == "repeat on" || text == "turn on repeat" || text == "turn repeat on"
+        ) {
             return VoiceCommand.SetRepeat(Player.REPEAT_MODE_ALL)
         }
-        if (text.contains("repeat off") || text.contains("turn off repeat") || text.contains("stop loop") || text.contains("no repeat")) {
+        if (text.contains("repeat off") || text.contains("turn off repeat") || text.contains("turn repeat off") ||
+            text.contains("stop loop") || text.contains("no repeat") || text.contains("disable repeat")
+        ) {
             return VoiceCommand.SetRepeat(Player.REPEAT_MODE_OFF)
         }
         return null
     }
 
     private fun parseSpeed(text: String): VoiceCommand.SetPlaybackSpeed? {
-        val speedRegex = Regex("(?:set speed|playback speed|speed)\\s+(\\d+(?:\\.\\d+)?)\\s*x?")
+        val speedRegex = Regex("(?:set speed(?: to)?|playback speed(?: to)?|speed(?: to)?)\\s+(\\d+(?:\\.\\d+)?)\\s*x?")
         speedRegex.find(text)?.let {
             val speed = it.groupValues[1].toFloatOrNull() ?: 1.0f
             return VoiceCommand.SetPlaybackSpeed(speed.coerceIn(0.5f, 2.0f))
         }
         if (text.contains("speed up") || text.contains("faster")) return VoiceCommand.SetPlaybackSpeed(1.25f)
         if (text.contains("slow down") || text.contains("slower")) return VoiceCommand.SetPlaybackSpeed(0.8f)
-        if (text.contains("normal speed") || text.contains("reset speed")) return VoiceCommand.SetPlaybackSpeed(1.0f)
+        if (text.contains("normal speed") || text.contains("reset speed") || text.contains("default speed")) {
+            return VoiceCommand.SetPlaybackSpeed(1.0f)
+        }
         return null
     }
 
@@ -266,7 +436,10 @@ object VoiceCommandParser {
     private fun parseEqualizerPreset(text: String): VoiceCommand.SetEqualizerPreset? {
         val presets = listOf("flat", "bass", "rock", "pop", "jazz", "electronic", "vocal", "acoustic", "classical")
         for (preset in presets) {
-            if (text.contains("preset $preset") || text.contains("equalizer $preset") || text.contains("eq $preset") || text.contains("set $preset")) {
+            if (text.contains("preset $preset") || text.contains("$preset preset") ||
+                text.contains("equalizer $preset") || text.contains("eq $preset") ||
+                text.contains("set $preset") || text.contains("switch to $preset")
+            ) {
                 return VoiceCommand.SetEqualizerPreset(preset)
             }
         }
@@ -274,57 +447,58 @@ object VoiceCommandParser {
     }
 
     private fun isToggleEqOn(text: String): Boolean {
-        return text in listOf("enable equalizer", "equalizer on", "turn on equalizer", "turn on eq", "enable eq")
+        return text in listOf("enable equalizer", "equalizer on", "turn on equalizer", "turn equalizer on", "turn on eq", "enable eq")
     }
 
     private fun isToggleEqOff(text: String): Boolean {
-        return text in listOf("disable equalizer", "equalizer off", "turn off equalizer", "turn off eq", "disable eq")
+        return text in listOf("disable equalizer", "equalizer off", "turn off equalizer", "turn equalizer off", "turn off eq", "disable eq")
     }
 
     private fun parseNavigation(text: String): VoiceCommand.NavigateTo? {
         if (text.contains("open equalizer") || text.contains("go to equalizer") || text.contains("show equalizer") || text.contains("sound preset")) {
             return VoiceCommand.NavigateTo("Settings")
         }
-        if (text.contains("go to library") || text.contains("open library") || text.contains("my music")) {
+        if (text.contains("go to library") || text.contains("open library") || text == "my music") {
             return VoiceCommand.NavigateTo("Library")
         }
-        if (text.contains("go to playlists") || text.contains("open playlists")) {
+        if (text.contains("go to playlists") || text.contains("open playlists") || text.contains("show playlists")) {
             return VoiceCommand.NavigateTo("Playlists")
         }
-        if (text.contains("go to settings") || text.contains("open settings")) {
+        if (text.contains("go to settings") || text.contains("open settings") || text.contains("show settings")) {
             return VoiceCommand.NavigateTo("Settings")
         }
-        if (text.contains("go to home") || text.contains("go home")) {
+        if (text.contains("go to home") || text.contains("go home") || text.contains("open home")) {
             return VoiceCommand.NavigateTo("Home")
         }
         return null
     }
 
     private fun parsePlayArtist(text: String, tracks: List<Track>): VoiceCommand.PlayArtist? {
-        val artistPrefixes = listOf("play songs by", "play music by", "play tracks by", "play artist", "listen to", "songs by", "music by")
+        val artistPrefixes = listOf(
+            "play songs by", "play music by", "play tracks by",
+            "play something by", "play a song by", "play artist",
+            "songs by", "music by", "tracks by"
+        )
         for (prefix in artistPrefixes) {
-            if (text.startsWith(prefix)) {
-                val query = text.removePrefix(prefix).trim()
+            if (text.startsWith("$prefix ")) {
+                val query = text.removePrefix("$prefix ").trim()
                 if (query.isNotBlank()) {
-                    return VoiceCommand.PlayArtist(query)
+                    val matchedArtist = findBestArtistMatch(query, tracks)
+                    return VoiceCommand.PlayArtist(matchedArtist ?: query)
                 }
             }
-        }
-        // Check if query exactly matches any known artist in the library
-        val matchedArtist = tracks.map { it.artist }.firstOrNull { it.equals(text, ignoreCase = true) }
-        if (matchedArtist != null) {
-            return VoiceCommand.PlayArtist(matchedArtist)
         }
         return null
     }
 
     private fun parsePlayAlbum(text: String, tracks: List<Track>): VoiceCommand.PlayAlbum? {
-        val albumPrefixes = listOf("play album", "play the album", "listen to album", "album")
+        val albumPrefixes = listOf("play the album", "play album", "listen to album", "listen to the album", "album")
         for (prefix in albumPrefixes) {
-            if (text.startsWith(prefix)) {
-                val query = text.removePrefix(prefix).trim()
+            if (text.startsWith("$prefix ")) {
+                val query = text.removePrefix("$prefix ").trim()
                 if (query.isNotBlank()) {
-                    return VoiceCommand.PlayAlbum(query)
+                    val matchedAlbum = findBestAlbumMatch(query, tracks)
+                    return VoiceCommand.PlayAlbum(matchedAlbum ?: query)
                 }
             }
         }
@@ -332,44 +506,85 @@ object VoiceCommandParser {
     }
 
     private fun parsePlayPlaylist(text: String, playlists: List<Playlist>): VoiceCommand.PlayPlaylist? {
-        if (text in listOf("play favorites", "play my favorites", "play favorite songs", "listen to favorites")) {
+        if (text in listOf("play favorites", "play my favorites", "play favorite songs", "listen to favorites", "play my favorite songs")) {
             return VoiceCommand.PlayPlaylist("Favorites")
         }
-        val playlistPrefixes = listOf("play playlist", "play my playlist", "listen to playlist", "playlist")
+        val playlistPrefixes = listOf("play my playlist", "play the playlist", "play playlist", "listen to playlist", "playlist")
         for (prefix in playlistPrefixes) {
-            if (text.startsWith(prefix)) {
-                val query = text.removePrefix(prefix).trim()
+            if (text.startsWith("$prefix ")) {
+                val query = text.removePrefix("$prefix ").trim()
                 if (query.isNotBlank()) {
-                    return VoiceCommand.PlayPlaylist(query)
+                    val matched = findBestPlaylistMatch(query, playlists)
+                    return VoiceCommand.PlayPlaylist(matched?.name ?: query)
                 }
             }
-        }
-        // Match against existing playlist names
-        val matchedPlaylist = playlists.firstOrNull { it.name.equals(text, ignoreCase = true) }
-        if (matchedPlaylist != null) {
-            return VoiceCommand.PlayPlaylist(matchedPlaylist.name)
         }
         return null
     }
 
-    private fun parsePlayTrack(text: String, tracks: List<Track>): VoiceCommand.PlayTrack? {
-        val playPrefixes = listOf("play song", "play track", "play the song", "play", "listen to song", "listen to")
+    private fun parsePlayMedia(
+        text: String,
+        tracks: List<Track>,
+        playlists: List<Playlist>
+    ): VoiceCommand? {
+        val playPrefixes = listOf(
+            "play the song called", "play song called", "play the track called",
+            "play the song", "play song", "play the track", "play track",
+            "listen to the song", "listen to song", "listen to",
+            "put on", "play me", "i want to listen to", "i want to hear", "play"
+        )
         for (prefix in playPrefixes) {
-            if (text.startsWith(prefix)) {
-                val query = text.removePrefix(prefix).trim()
-                if (query.isNotBlank()) {
-                    return VoiceCommand.PlayTrack(query)
+            if (text.startsWith("$prefix ")) {
+                val query = text.removePrefix("$prefix ").trim()
+                if (query.isBlank()) continue
+
+                // Handle "play <song> by <artist>"
+                val byMatch = Regex("^(.+?)\\s+by\\s+(.+)$").find(query)
+                if (byMatch != null && !prefix.contains("song")) {
+                    val titlePart = byMatch.groupValues[1].trim()
+                    val artistPart = byMatch.groupValues[2].trim()
+                    val combinedMatch = findBestTrackMatch("$titlePart $artistPart", tracks)
+                    if (combinedMatch != null) {
+                        return VoiceCommand.PlayTrack(combinedMatch.title)
+                    }
                 }
+
+                // Compare best match across Track, Artist, Album, Playlist
+                val trackCandidate = findBestTrackMatchWithScore(query, tracks)
+                val artistCandidate = findBestArtistMatchWithScore(query, tracks)
+                val albumCandidate = findBestAlbumMatchWithScore(query, tracks)
+                val playlistCandidate = findBestPlaylistMatchWithScore(query, playlists)
+
+                val bestTrackScore = trackCandidate?.second ?: 0.0
+                val bestArtistScore = artistCandidate?.second ?: 0.0
+                val bestAlbumScore = albumCandidate?.second ?: 0.0
+                val bestPlaylistScore = playlistCandidate?.second ?: 0.0
+
+                val maxScore = maxOf(bestTrackScore, bestArtistScore, bestAlbumScore, bestPlaylistScore)
+                if (maxScore >= MIN_MATCH_THRESHOLD) {
+                    return when {
+                        bestTrackScore == maxScore && trackCandidate != null -> VoiceCommand.PlayTrack(trackCandidate.first.title)
+                        bestArtistScore == maxScore && artistCandidate != null -> VoiceCommand.PlayArtist(artistCandidate.first)
+                        bestAlbumScore == maxScore && albumCandidate != null -> VoiceCommand.PlayAlbum(albumCandidate.first)
+                        playlistCandidate != null -> VoiceCommand.PlayPlaylist(playlistCandidate.first.name)
+                        else -> VoiceCommand.PlayTrack(query)
+                    }
+                }
+
+                return VoiceCommand.PlayTrack(query)
             }
         }
         return null
     }
 
     private fun parseSearch(text: String): VoiceCommand.Search? {
-        val searchPrefixes = listOf("search for", "search", "find song", "find artist", "find music", "find", "look for")
+        val searchPrefixes = listOf(
+            "search for", "search library for", "search",
+            "find song", "find artist", "find music", "find", "look for"
+        )
         for (prefix in searchPrefixes) {
-            if (text.startsWith(prefix)) {
-                val query = text.removePrefix(prefix).trim()
+            if (text.startsWith("$prefix ")) {
+                val query = text.removePrefix("$prefix ").trim()
                 if (query.isNotBlank()) {
                     return VoiceCommand.Search(query)
                 }
@@ -378,24 +593,239 @@ object VoiceCommandParser {
         return null
     }
 
-    fun findBestTrackMatch(query: String, tracks: List<Track>): Track? {
-        if (tracks.isEmpty() || query.isBlank()) return null
-        val q = query.lowercase(Locale.getDefault())
+    private fun findSmartLibraryFallback(
+        text: String,
+        tracks: List<Track>,
+        playlists: List<Playlist>
+    ): VoiceCommand? {
+        val trackCandidate = findBestTrackMatchWithScore(text, tracks)
+        val artistCandidate = findBestArtistMatchWithScore(text, tracks)
+        val albumCandidate = findBestAlbumMatchWithScore(text, tracks)
+        val playlistCandidate = findBestPlaylistMatchWithScore(text, playlists)
 
-        // 1. Exact title match
-        tracks.firstOrNull { it.title.lowercase(Locale.getDefault()) == q }?.let { return it }
+        val bestTrackScore = trackCandidate?.second ?: 0.0
+        val bestArtistScore = artistCandidate?.second ?: 0.0
+        val bestAlbumScore = albumCandidate?.second ?: 0.0
+        val bestPlaylistScore = playlistCandidate?.second ?: 0.0
 
-        // 2. Starts with query
-        tracks.firstOrNull { it.title.lowercase(Locale.getDefault()).startsWith(q) }?.let { return it }
+        val maxScore = maxOf(bestTrackScore, bestArtistScore, bestAlbumScore, bestPlaylistScore)
+        if (maxScore < 0.72) return null
 
-        // 3. Contains query
-        tracks.firstOrNull { it.title.lowercase(Locale.getDefault()).contains(q) }?.let { return it }
-
-        // 4. Combined title + artist match
-        tracks.firstOrNull {
-            "${it.title} ${it.artist}".lowercase(Locale.getDefault()).contains(q)
-        }?.let { return it }
-
-        return null
+        return when {
+            bestTrackScore == maxScore && trackCandidate != null -> VoiceCommand.PlayTrack(trackCandidate.first.title)
+            bestArtistScore == maxScore && artistCandidate != null -> VoiceCommand.PlayArtist(artistCandidate.first)
+            bestAlbumScore == maxScore && albumCandidate != null -> VoiceCommand.PlayAlbum(albumCandidate.first)
+            playlistCandidate != null -> VoiceCommand.PlayPlaylist(playlistCandidate.first.name)
+            else -> null
+        }
     }
+
+    fun findBestTrackMatch(query: String, tracks: List<Track>): Track? {
+        return findBestTrackMatchWithScore(query, tracks)?.first
+    }
+
+    fun findTracksForArtist(artistQuery: String, tracks: List<Track>): List<Track> {
+        if (tracks.isEmpty() || artistQuery.isBlank()) return emptyList()
+        val matchedArtist = findBestArtistMatch(artistQuery, tracks)
+        if (matchedArtist != null) {
+            val matchedTracks = tracks.filter { it.artist.equals(matchedArtist, ignoreCase = true) }
+            if (matchedTracks.isNotEmpty()) return matchedTracks
+        }
+        return tracks.filter { scoreTextMatch(artistQuery, it.artist) >= MIN_MATCH_THRESHOLD }
+    }
+
+    fun findTracksForAlbum(albumQuery: String, tracks: List<Track>): List<Track> {
+        if (tracks.isEmpty() || albumQuery.isBlank()) return emptyList()
+        val matchedAlbum = findBestAlbumMatch(albumQuery, tracks)
+        if (matchedAlbum != null) {
+            val matchedTracks = tracks.filter { it.album.equals(matchedAlbum, ignoreCase = true) }
+            if (matchedTracks.isNotEmpty()) return matchedTracks
+        }
+        return tracks.filter { scoreTextMatch(albumQuery, it.album) >= MIN_MATCH_THRESHOLD }
+    }
+
+    fun findBestPlaylistMatch(query: String, playlists: List<Playlist>): Playlist? {
+        return findBestPlaylistMatchWithScore(query, playlists)?.first
+    }
+
+    private fun findBestTrackMatchWithScore(query: String, tracks: List<Track>): Pair<Track, Double>? {
+        if (tracks.isEmpty() || query.isBlank()) return null
+        var best: Track? = null
+        var bestScore = 0.0
+
+        for (track in tracks) {
+            val titleScore = scoreTextMatch(query, track.title)
+            val combinedScore = scoreTextMatch(query, "${track.title} ${track.artist}") * 0.96
+            val score = max(titleScore, combinedScore)
+            if (score > bestScore) {
+                bestScore = score
+                best = track
+            }
+        }
+
+        return if (best != null && bestScore >= MIN_MATCH_THRESHOLD) best to bestScore else null
+    }
+
+    private fun findBestArtistMatch(query: String, tracks: List<Track>): String? {
+        return findBestArtistMatchWithScore(query, tracks)?.first
+    }
+
+    private fun findBestArtistMatchWithScore(query: String, tracks: List<Track>): Pair<String, Double>? {
+        val artists = tracks.map { it.artist }.filter { it.isNotBlank() }.distinct()
+        var best: String? = null
+        var bestScore = 0.0
+        for (artist in artists) {
+            val score = scoreTextMatch(query, artist)
+            if (score > bestScore) {
+                bestScore = score
+                best = artist
+            }
+        }
+        return if (best != null && bestScore >= MIN_MATCH_THRESHOLD) best to bestScore else null
+    }
+
+    private fun findBestAlbumMatch(query: String, tracks: List<Track>): String? {
+        return findBestAlbumMatchWithScore(query, tracks)?.first
+    }
+
+    private fun findBestAlbumMatchWithScore(query: String, tracks: List<Track>): Pair<String, Double>? {
+        val albums = tracks.map { it.album }.filter { it.isNotBlank() }.distinct()
+        var best: String? = null
+        var bestScore = 0.0
+        for (album in albums) {
+            val score = scoreTextMatch(query, album)
+            if (score > bestScore) {
+                bestScore = score
+                best = album
+            }
+        }
+        return if (best != null && bestScore >= MIN_MATCH_THRESHOLD) best to bestScore else null
+    }
+
+    private fun findBestPlaylistMatchWithScore(query: String, playlists: List<Playlist>): Pair<Playlist, Double>? {
+        if (playlists.isEmpty() || query.isBlank()) return null
+        var best: Playlist? = null
+        var bestScore = 0.0
+        for (playlist in playlists) {
+            val score = scoreTextMatch(query, playlist.name)
+            if (score > bestScore) {
+                bestScore = score
+                best = playlist
+            }
+        }
+        return if (best != null && bestScore >= MIN_MATCH_THRESHOLD) best to bestScore else null
+    }
+
+    /**
+     * Computes a 0.0..1.0 similarity score between a spoken query and a library metadata string,
+     * resilient to punctuation, "(feat. ...)", missing/extra spaces ("star boy" vs "Starboy"),
+     * minor STT word errors, and phonetic variants ("the weekend" vs "The Weeknd").
+     */
+    internal fun scoreTextMatch(query: String, target: String): Double {
+        val nq = cleanMetadataForMatch(query)
+        val nt = cleanMetadataForMatch(target)
+        if (nq.isBlank() || nt.isBlank()) return 0.0
+
+        if (nq == nt) return 1.0
+
+        val nqNoSpace = nq.replace(" ", "")
+        val ntNoSpace = nt.replace(" ", "")
+        if (nqNoSpace == ntNoSpace) return 0.97
+
+        if (nt.startsWith(nq) && nq.length >= 3) {
+            return 0.90 + (0.05 * (nq.length.toDouble() / nt.length.coerceAtLeast(1)))
+        }
+        if (nt.contains(nq) && nq.length >= 3) {
+            return 0.84 + (0.05 * (nq.length.toDouble() / nt.length.coerceAtLeast(1)))
+        }
+        if (nq.contains(nt) && nt.length >= 3) {
+            return 0.82
+        }
+
+        // Token-level overlap + fuzzy token alignment
+        val qTokens = nq.split(" ").filter { it.isNotBlank() }
+        val tTokens = nt.split(" ").filter { it.isNotBlank() }
+        val tokenScore = if (qTokens.isNotEmpty() && tTokens.isNotEmpty()) {
+            val matchedWeight = qTokens.sumOf { qt ->
+                tTokens.maxOf { tt ->
+                    max(levenshteinSimilarity(qt, tt), levenshteinSimilarity(phoneticNormalize(qt), phoneticNormalize(tt)))
+                }
+            }
+            matchedWeight / max(qTokens.size, tTokens.size).toDouble()
+        } else 0.0
+
+        val wholeEditScore = levenshteinSimilarity(nqNoSpace, ntNoSpace)
+        val phoneticScore = levenshteinSimilarity(phoneticNormalize(nqNoSpace), phoneticNormalize(ntNoSpace))
+
+        return maxOf(tokenScore, wholeEditScore, phoneticScore * 0.95)
+    }
+
+    private fun cleanMetadataForMatch(raw: String): String {
+        return raw.lowercase(Locale.getDefault())
+            .replace(Regex("\\.(mp3|flac|wav|m4a|aac|ogg|opus)$"), "")
+            .replace(Regex("\\((?:feat\\.?|ft\\.?|featuring|official|audio|video|lyrics|remaster).*?\\)"), " ")
+            .replace(Regex("\\[(?:feat\\.?|ft\\.?|featuring|official|audio|video|lyrics|remaster).*?\\]"), " ")
+            .replace(Regex("^\\d{1,3}\\s*[-.]\\s+"), "")
+            .replace("&", " and ")
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun phoneticNormalize(text: String): String {
+        if (text.isBlank()) return ""
+        return text
+            .replace("ph", "f")
+            .replace("ck", "k")
+            .replace("qu", "k")
+            .replace("ee", "i")
+            .replace("ea", "i")
+            .replace("oo", "u")
+            .replace(Regex("([a-z])\\1+"), "$1")
+            // Drop unstressed interior vowels after the first character for consonant-skeleton matching ("weeknd" <-> "weekend")
+            .let { s ->
+                if (s.length <= 3) s
+                else s.first() + s.drop(1).replace(Regex("[aeiou]"), "")
+            }
+    }
+
+    private fun levenshteinSimilarity(a: String, b: String): Double {
+        if (a == b) return 1.0
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        val maxLen = max(a.length, b.length)
+        val dist = levenshteinDistance(a, b)
+        return (1.0 - dist.toDouble() / maxLen.toDouble()).coerceIn(0.0, 1.0)
+    }
+
+    private fun levenshteinDistance(a: String, b: String): Int {
+        val dp = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            var prev = dp[0]
+            dp[0] = i
+            for (j in 1..b.length) {
+                val temp = dp[j]
+                dp[j] = if (a[i - 1] == b[j - 1]) {
+                    prev
+                } else {
+                    1 + min(prev, min(dp[j], dp[j - 1]))
+                }
+                prev = temp
+            }
+        }
+        return dp[b.length]
+    }
+
+    private const val MIN_MATCH_THRESHOLD = 0.62
+
+    private val WORD_TO_DIGIT = mapOf(
+        "zero" to 0, "one" to 1, "two" to 2, "three" to 3, "four" to 4,
+        "five" to 5, "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9
+    )
+
+    private val WORD_TO_NUM = WORD_TO_DIGIT + mapOf(
+        "ten" to 10, "eleven" to 11, "twelve" to 12, "thirteen" to 13, "fourteen" to 14,
+        "fifteen" to 15, "sixteen" to 16, "seventeen" to 17, "eighteen" to 18, "nineteen" to 19,
+        "twenty" to 20, "thirty" to 30, "forty" to 40, "fifty" to 50,
+        "sixty" to 60, "seventy" to 70, "eighty" to 80, "ninety" to 90
+    )
 }

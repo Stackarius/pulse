@@ -22,7 +22,11 @@ import java.util.Locale
 
 sealed interface VoiceState {
     object Idle : VoiceState
-    data class Listening(val rmsDb: Float, val partialText: String) : VoiceState
+    data class Listening(
+        val rmsDb: Float,
+        val partialText: String,
+        val isSpeechDetected: Boolean = false
+    ) : VoiceState
     data class Processing(val spokenText: String) : VoiceState
     data class Success(
         val spokenText: String,
@@ -46,6 +50,9 @@ class VoiceCommandManager(
     private val ttsSpeaker = VoiceFeedbackSpeaker(context)
 
     private var speechRecognizer: SpeechRecognizer? = null
+    private var startupJob: Job? = null
+    private var lastPartialTranscript: String = ""
+    private var wasPlayingBeforeListening: Boolean = false
 
     private val _voiceState = MutableStateFlow<VoiceState>(VoiceState.Idle)
     val voiceState: StateFlow<VoiceState> = _voiceState.asStateFlow()
@@ -81,33 +88,91 @@ class VoiceCommandManager(
             return
         }
 
-        stopListening()
+        startupJob?.cancel()
+        destroyRecognizer()
+        ttsSpeaker.stop()
+        lastPartialTranscript = ""
 
-        try {
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
-                setRecognitionListener(createRecognitionListener())
+        // Pause active music while listening so song audio doesn't drown out the user's voice
+        val pausedMusic = playbackConnection.isPlaying.value
+        if (pausedMusic) {
+            wasPlayingBeforeListening = true
+            playbackConnection.pause()
+        } else {
+            wasPlayingBeforeListening = false
+        }
+
+        _voiceState.value = VoiceState.Listening(rmsDb = 0f, partialText = "", isSpeechDetected = false)
+
+        startupJob = scope.launch {
+            if (pausedMusic) {
+                // Brief settle window so speaker output stops before opening mic capture
+                delay(120L)
             }
+            if (_voiceState.value !is VoiceState.Listening) return@launch
 
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            try {
+                val languageTag = Locale.getDefault().toLanguageTag()
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+                    setRecognitionListener(createRecognitionListener())
+                }
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+                    putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                }
+
+                speechRecognizer?.startListening(intent)
+            } catch (e: Exception) {
+                Log.e(tag, "Failed to start speech recognizer: ${e.message}")
+                restorePlaybackIfNeeded()
+                _voiceState.value = VoiceState.Error("Failed to start microphone: ${e.message}")
             }
+        }
+    }
 
-            _voiceState.value = VoiceState.Listening(rmsDb = 0f, partialText = "")
-            speechRecognizer?.startListening(intent)
-        } catch (e: Exception) {
-            Log.e(tag, "Failed to start speech recognizer: ${e.message}")
-            _voiceState.value = VoiceState.Error("Failed to start microphone: ${e.message}")
+    /**
+     * Signals the recognizer that the user finished speaking and waits for final recognition results
+     * instead of destroying the recognizer prematurely.
+     */
+    fun finishListening() {
+        startupJob?.cancel()
+        val recognizer = speechRecognizer
+        if (recognizer != null) {
+            try {
+                _voiceState.value = VoiceState.Processing(lastPartialTranscript)
+                recognizer.stopListening()
+            } catch (e: Exception) {
+                Log.e(tag, "Error finishing speech listening: ${e.message}")
+                if (lastPartialTranscript.isNotBlank()) {
+                    executeVoiceCandidates(listOf(lastPartialTranscript))
+                } else {
+                    cancelListening()
+                }
+            }
+        } else if (lastPartialTranscript.isNotBlank()) {
+            executeVoiceCandidates(listOf(lastPartialTranscript))
+        } else {
+            cancelListening()
         }
     }
 
     fun stopListening() {
+        startupJob?.cancel()
+        destroyRecognizer()
+    }
+
+    private fun destroyRecognizer() {
         try {
-            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
             speechRecognizer?.destroy()
         } catch (e: Exception) {
             Log.e(tag, "Error destroying recognizer: ${e.message}")
@@ -117,7 +182,10 @@ class VoiceCommandManager(
     }
 
     fun cancelListening() {
-        stopListening()
+        startupJob?.cancel()
+        destroyRecognizer()
+        lastPartialTranscript = ""
+        restorePlaybackIfNeeded()
         _voiceState.value = VoiceState.Idle
     }
 
@@ -126,14 +194,23 @@ class VoiceCommandManager(
         _voiceState.value = VoiceState.Idle
     }
 
+    private fun restorePlaybackIfNeeded() {
+        if (wasPlayingBeforeListening) {
+            wasPlayingBeforeListening = false
+            playbackConnection.play()
+        }
+    }
+
     private fun createRecognitionListener(): RecognitionListener {
         return object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                _voiceState.value = VoiceState.Listening(rmsDb = 0f, partialText = "Listening...")
+                _voiceState.value = VoiceState.Listening(rmsDb = 0f, partialText = "", isSpeechDetected = false)
             }
 
             override fun onBeginningOfSpeech() {
-                _voiceState.value = VoiceState.Listening(rmsDb = 15f, partialText = "Hearing voice...")
+                val current = _voiceState.value
+                val partial = if (current is VoiceState.Listening) current.partialText else lastPartialTranscript
+                _voiceState.value = VoiceState.Listening(rmsDb = 15f, partialText = partial, isSpeechDetected = true)
             }
 
             override fun onRmsChanged(rmsdB: Float) {
@@ -146,42 +223,70 @@ class VoiceCommandManager(
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
-                val current = _voiceState.value
-                val partial = if (current is VoiceState.Listening) current.partialText else ""
-                _voiceState.value = VoiceState.Processing(partial)
+                _voiceState.value = VoiceState.Processing(lastPartialTranscript)
             }
 
             override fun onError(error: Int) {
+                if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
+                    lastPartialTranscript.isNotBlank()
+                ) {
+                    val rescued = lastPartialTranscript
+                    lastPartialTranscript = ""
+                    executeVoiceCandidates(listOf(rescued))
+                    return
+                }
+
                 val errorMsg = when (error) {
-                    SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
-                    SpeechRecognizer.ERROR_CLIENT -> "Client speech error"
+                    SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error. Check that no other app is recording."
+                    SpeechRecognizer.ERROR_CLIENT -> "Voice session interrupted. Tap the mic to try again."
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required"
                     SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during speech recognition"
-                    SpeechRecognizer.ERROR_NO_MATCH -> "No command detected. Tap the mic and speak clearly."
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer busy"
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard before timeout"
+                    SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap the mic and speak clearly, or type below."
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer busy. Tap the mic again in a moment."
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard. Tap the mic and speak right away."
                     else -> "Speech recognition error ($error)"
                 }
                 Log.w(tag, "SpeechRecognizer error: $errorMsg")
+                destroyRecognizer()
+                lastPartialTranscript = ""
+                restorePlaybackIfNeeded()
                 _voiceState.value = VoiceState.Error(errorMsg)
             }
 
             override fun onResults(results: Bundle?) {
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val recognizedText = matches?.firstOrNull() ?: ""
-                if (recognizedText.isNotBlank()) {
-                    executeVoiceCommand(recognizedText)
+                val matches = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotBlank() }
+                    .orEmpty()
+
+                val candidates = when {
+                    matches.isNotEmpty() -> matches
+                    lastPartialTranscript.isNotBlank() -> listOf(lastPartialTranscript)
+                    else -> emptyList()
+                }
+                lastPartialTranscript = ""
+
+                if (candidates.isNotEmpty()) {
+                    executeVoiceCandidates(candidates)
                 } else {
+                    destroyRecognizer()
+                    restorePlaybackIfNeeded()
                     _voiceState.value = VoiceState.Error("Could not recognize voice command")
                 }
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
                 val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val partial = matches?.firstOrNull() ?: ""
+                val partial = matches?.firstOrNull()?.trim() ?: ""
                 if (partial.isNotBlank()) {
+                    lastPartialTranscript = partial
                     val currentRms = (_voiceState.value as? VoiceState.Listening)?.rmsDb ?: 10f
-                    _voiceState.value = VoiceState.Listening(rmsDb = currentRms, partialText = partial)
+                    _voiceState.value = VoiceState.Listening(
+                        rmsDb = currentRms,
+                        partialText = partial,
+                        isSpeechDetected = true
+                    )
                 }
             }
 
@@ -190,41 +295,71 @@ class VoiceCommandManager(
     }
 
     /**
-     * Executes a voice command transcript either captured from microphone or entered via text / chip buttons.
+     * Executes a single voice command transcript entered via text or suggestion chips.
      */
     fun executeVoiceCommand(spokenText: String) {
-        stopListening()
         val text = spokenText.trim()
         if (text.isBlank()) return
+        executeVoiceCandidates(listOf(text))
+    }
 
-        _voiceState.value = VoiceState.Processing(text)
+    private fun executeVoiceCandidates(candidates: List<String>) {
+        startupJob?.cancel()
+        destroyRecognizer()
+
+        val initialDisplay = candidates.firstOrNull().orEmpty()
+        if (initialDisplay.isBlank()) return
+
+        _voiceState.value = VoiceState.Processing(initialDisplay)
 
         scope.launch {
             val tracks = tracksProvider()
             val playlists = playlistsProvider()
 
-            val command = VoiceCommandParser.parse(
-                spokenText = text,
+            val (chosenText, command) = VoiceCommandParser.parseBestCandidate(
+                candidates = candidates,
                 tracks = tracks,
                 playlists = playlists
             )
 
-            val result = executeCommandInternal(command, text, tracks, playlists)
+            val result = executeCommandInternal(command, chosenText, tracks, playlists)
+
+            handlePostCommandPlayback(command, result.isSuccess)
 
             _voiceState.value = VoiceState.Success(
-                spokenText = text,
+                spokenText = chosenText,
                 command = command,
                 responseText = result.feedbackMessage,
                 matchedTrack = result.targetTrack
             )
 
-            // Speak audio feedback response
             if (_isTtsEnabled.value) {
                 ttsSpeaker.speak(result.feedbackMessage)
             }
 
-            // Append to command history
             _commandHistory.value = (listOf(result) + _commandHistory.value).take(30)
+        }
+    }
+
+    private fun handlePostCommandPlayback(command: VoiceCommand, isSuccess: Boolean) {
+        if (!wasPlayingBeforeListening) return
+        val shouldStayPausedOrChanged = when (command) {
+            is VoiceCommand.Pause -> true
+            is VoiceCommand.Resume,
+            is VoiceCommand.Next,
+            is VoiceCommand.Previous,
+            is VoiceCommand.PlayRandom,
+            is VoiceCommand.PlayTrack,
+            is VoiceCommand.PlayArtist,
+            is VoiceCommand.PlayAlbum,
+            is VoiceCommand.PlayPlaylist -> isSuccess
+            else -> false
+        }
+
+        if (shouldStayPausedOrChanged) {
+            wasPlayingBeforeListening = false
+        } else {
+            restorePlaybackIfNeeded()
         }
     }
 
@@ -298,7 +433,7 @@ class VoiceCommandManager(
             }
 
             is VoiceCommand.PlayArtist -> {
-                val artistTracks = tracks.filter { it.artist.contains(command.artistName, ignoreCase = true) }
+                val artistTracks = VoiceCommandParser.findTracksForArtist(command.artistName, tracks)
                 if (artistTracks.isNotEmpty()) {
                     val first = artistTracks.first()
                     playbackConnection.playTrack(first, artistTracks)
@@ -309,7 +444,7 @@ class VoiceCommandManager(
             }
 
             is VoiceCommand.PlayAlbum -> {
-                val albumTracks = tracks.filter { it.album.contains(command.albumName, ignoreCase = true) }
+                val albumTracks = VoiceCommandParser.findTracksForAlbum(command.albumName, tracks)
                 if (albumTracks.isNotEmpty()) {
                     val first = albumTracks.first()
                     playbackConnection.playTrack(first, albumTracks)
@@ -329,7 +464,7 @@ class VoiceCommandManager(
                         VoiceExecutionResult(command, rawText, "Your favorites playlist is currently empty", isSuccess = false)
                     }
                 } else {
-                    val playlist = playlists.firstOrNull { it.name.contains(command.playlistName, ignoreCase = true) }
+                    val playlist = VoiceCommandParser.findBestPlaylistMatch(command.playlistName, playlists)
                     if (playlist != null) {
                         val playlistTracks = musicRepository.getTracksForPlaylist(playlist.id).first()
                         if (playlistTracks.isNotEmpty()) {
@@ -450,7 +585,8 @@ class VoiceCommandManager(
     }
 
     fun release() {
-        stopListening()
+        startupJob?.cancel()
+        destroyRecognizer()
         ttsSpeaker.shutdown()
         scope.cancel()
     }

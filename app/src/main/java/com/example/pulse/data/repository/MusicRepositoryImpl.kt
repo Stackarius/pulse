@@ -75,6 +75,10 @@ class MusicRepositoryImpl(
         trackDao.updateTrackMetadata(trackId, title, artist, album)
     }
 
+    override suspend fun updateTrackArtwork(trackId: Long, albumArtUri: String?) {
+        trackDao.updateTrackArtwork(trackId, albumArtUri)
+    }
+
     override fun getAllPlaylists(): Flow<List<Playlist>> {
         return playlistDao.getAllPlaylists().map { list ->
             list.map { entity ->

@@ -20,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -125,6 +126,9 @@ fun PlayerScreen(
     val duration by playbackConnection.playbackDuration.collectAsState()
     val shuffleEnabled by playbackConnection.shuffleEnabled.collectAsState()
     val repeatMode by playbackConnection.repeatMode.collectAsState()
+    val loopPointAMs by playbackConnection.loopPointAMs.collectAsState()
+    val loopPointBMs by playbackConnection.loopPointBMs.collectAsState()
+    val resumedFromMs by playbackConnection.resumedFromMs.collectAsState()
 
     if (track == null) return
 
@@ -134,6 +138,7 @@ fun PlayerScreen(
     var showLyricInputDialog by remember { mutableStateOf(false) }
     var fileLyricText by remember { mutableStateOf<String?>(null) }
     var showLyricsPanel by remember { mutableStateOf(false) }
+    var showAbLoopBar by remember { mutableStateOf(false) }
     var showEqualizerSheet by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
 
@@ -381,20 +386,40 @@ fun PlayerScreen(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        val isAbActive = showAbLoopBar || loopPointAMs != null || loopPointBMs != null
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isAbActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .clickable { showAbLoopBar = !isAbActive }
+                                .testTag("ab_loop_toggle_pill")
+                        ) {
+                            Text(
+                                text = "A–B",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.5.sp,
+                                color = if (isAbActive) MaterialTheme.colorScheme.onPrimary else fgColor,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                            )
+                        }
+
                         Surface(
                             shape = CircleShape,
                             color = if (showLyricsPanel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
                             border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
-                            modifier = Modifier.clickable { showLyricsPanel = !showLyricsPanel }
+                            modifier = Modifier
+                                .clickable { showLyricsPanel = !showLyricsPanel }
+                                .testTag("lyrics_toggle_pill")
                         ) {
                             Text(
                                 text = if (showLyricsPanel) "Artwork" else "Lyrics",
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 11.5.sp,
                                 color = if (showLyricsPanel) MaterialTheme.colorScheme.onPrimary else fgColor,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                             )
                         }
 
@@ -410,6 +435,100 @@ fun PlayerScreen(
                                     contentDescription = "Track Options",
                                     tint = fgColor,
                                     modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val resumePosition = resumedFromMs
+                if (resumePosition != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .clickable { playbackConnection.restartCurrentTrack() }
+                            .testTag("resume_restart_pill")
+                    ) {
+                        Text(
+                            text = "Resumed ${formatTime(resumePosition)} · Restart",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = fgColor,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                if (showAbLoopBar || loopPointAMs != null || loopPointBMs != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ab_loop_controls_row"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val aSelected = loopPointAMs != null
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (aSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { playbackConnection.setLoopPointA() }
+                                .testTag("ab_loop_set_a_button")
+                        ) {
+                            Text(
+                                text = loopPointAMs?.let { "A ${formatTime(it)}" } ?: "Set A",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                color = if (aSelected) MaterialTheme.colorScheme.onPrimary else fgColor,
+                                modifier = Modifier.padding(vertical = 10.dp)
+                            )
+                        }
+
+                        val bSelected = loopPointBMs != null
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (bSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { playbackConnection.setLoopPointB() }
+                                .testTag("ab_loop_set_b_button")
+                        ) {
+                            Text(
+                                text = loopPointBMs?.let { "B ${formatTime(it)}" } ?: "Set B",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                color = if (bSelected) MaterialTheme.colorScheme.onPrimary else fgColor,
+                                modifier = Modifier.padding(vertical = 10.dp)
+                            )
+                        }
+
+                        if (aSelected || bSelected) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.background,
+                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier
+                                    .clickable {
+                                        playbackConnection.clearAbLoop()
+                                        showAbLoopBar = false
+                                    }
+                                    .testTag("ab_loop_clear_button")
+                            ) {
+                                Text(
+                                    text = "Clear",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = mutedColor,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                                 )
                             }
                         }
@@ -437,6 +556,36 @@ fun PlayerScreen(
                     ),
                     modifier = Modifier.testTag("track_seekbar")
                 )
+
+                val pointA = loopPointAMs
+                val pointB = loopPointBMs
+                if (duration > 0L && pointA != null) {
+                    val startRatio = (pointA.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+                    val endRatio = ((pointB ?: pointA).toFloat() / duration.toFloat()).coerceIn(startRatio, 1f)
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                            .height(4.dp)
+                    ) {
+                        val barWidth = maxWidth
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp)
+                                .align(Alignment.CenterStart)
+                                .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.35f), CircleShape)
+                        )
+                        val spanFraction = (endRatio - startRatio).coerceAtLeast(0.015f)
+                        Box(
+                            modifier = Modifier
+                                .offset(x = barWidth * startRatio)
+                                .width(barWidth * spanFraction)
+                                .height(4.dp)
+                                .background(MaterialTheme.colorScheme.primary, CircleShape)
+                        )
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -732,15 +881,45 @@ fun SyncedLyricsPanel(
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
+    var isDragging by remember { mutableStateOf(false) }
     var isUserInteracting by remember { mutableStateOf(false) }
 
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress) {
-            isUserInteracting = true
-        } else if (isUserInteracting) {
-            delay(3500)
+    LaunchedEffect(listState.interactionSource) {
+        listState.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> {
+                    isDragging = true
+                    isUserInteracting = true
+                }
+                is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                    isDragging = false
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(isDragging, isUserInteracting) {
+        if (!isDragging && isUserInteracting) {
+            delay(3000L)
             isUserInteracting = false
         }
+    }
+
+    suspend fun scrollToCenter(index: Int) {
+        if (index !in lyricLines.indices) return
+        val layoutInfo = listState.layoutInfo
+        val visibleItem = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+        val itemHeightPx = visibleItem?.size ?: with(density) { 52.dp.toPx().roundToInt() }
+        val viewportCenterOffset = if (layoutInfo.viewportEndOffset > layoutInfo.viewportStartOffset) {
+            (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
+        } else {
+            0
+        }
+        val scrollOffset = (itemHeightPx / 2) - viewportCenterOffset
+        listState.animateScrollToItem(
+            index = index,
+            scrollOffset = scrollOffset
+        )
     }
 
     BoxWithConstraints(
@@ -760,26 +939,21 @@ fun SyncedLyricsPanel(
                 )
             }
     ) {
-        val viewportHeightPx = with(density) { maxHeight.toPx() }
         val halfViewportDp = maxHeight / 2
 
-        LaunchedEffect(activeIndex, isUserInteracting) {
+        LaunchedEffect(activeIndex, isUserInteracting, lyricLines) {
             if (!isUserInteracting && lyricLines.isNotEmpty() && activeIndex in lyricLines.indices) {
-                val approxItemHeightPx = with(density) { 56.dp.toPx() }
-                val targetCenterOffsetPx = (viewportHeightPx / 2f) - (approxItemHeightPx / 2f)
-
-                listState.animateScrollToItem(
-                    index = activeIndex,
-                    scrollOffset = -targetCenterOffsetPx.toInt()
-                )
+                scrollToCenter(activeIndex)
             }
         }
 
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("synced_lyrics_list"),
             contentPadding = PaddingValues(
-                top = halfViewportDp - 30.dp,
+                top = halfViewportDp,
                 bottom = halfViewportDp
             ),
             verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -838,15 +1012,11 @@ fun SyncedLyricsPanel(
                             onSeekTo(line.timestampMs)
                             isUserInteracting = false
                             scope.launch {
-                                val approxItemHeightPx = with(density) { 56.dp.toPx() }
-                                val targetCenterOffsetPx = (viewportHeightPx / 2f) - (approxItemHeightPx / 2f)
-                                listState.animateScrollToItem(
-                                    index = index,
-                                    scrollOffset = -targetCenterOffsetPx.toInt()
-                                )
+                                scrollToCenter(index)
                             }
                         }
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                        .padding(horizontal = 20.dp, vertical = 10.dp)
+                        .testTag("lyric_line_$index"),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -873,17 +1043,14 @@ fun SyncedLyricsPanel(
                     color = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     shadowElevation = 4.dp,
-                    modifier = Modifier.clickable {
-                        isUserInteracting = false
-                        scope.launch {
-                            val approxItemHeightPx = with(density) { 56.dp.toPx() }
-                            val targetCenterOffsetPx = (viewportHeightPx / 2f) - (approxItemHeightPx / 2f)
-                            listState.animateScrollToItem(
-                                index = activeIndex,
-                                scrollOffset = -targetCenterOffsetPx.toInt()
-                            )
+                    modifier = Modifier
+                        .clickable {
+                            isUserInteracting = false
+                            scope.launch {
+                                scrollToCenter(activeIndex)
+                            }
                         }
-                    }
+                        .testTag("sync_lyrics_button")
                 ) {
                     Text(
                         text = "Sync with music",
@@ -911,22 +1078,30 @@ fun parseLyrics(lyricsText: String, songDurationMs: Long = 0L): List<LyricLine> 
     val lines = lyricsText.split("\n", "\r")
     val result = mutableListOf<LyricLine>()
 
-    val timestampPattern = """\[(\d+):(\d+)(?:\.(\d+))?\]""".toRegex()
+    val timestampPattern = """\[(\d+):(\d+)(?:[.:](\d+))?\]""".toRegex()
+    val offsetPattern = """^\[offset:\s*([+-]?\d+)\s*\]$""".toRegex(RegexOption.IGNORE_CASE)
     val metadataHeaderPattern = """^\[(ti|ar|al|by|offset|re|ve|length):.*\]$""".toRegex(RegexOption.IGNORE_CASE)
 
+    var offsetMs = 0L
     val unTimedLines = mutableListOf<String>()
 
     for (rawLine in lines) {
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) continue
+
+        val offsetMatch = offsetPattern.find(trimmed)
+        if (offsetMatch != null) {
+            offsetMs = offsetMatch.groupValues[1].toLongOrNull() ?: 0L
+            continue
+        }
         if (metadataHeaderPattern.matches(trimmed)) continue
 
         val matches = timestampPattern.findAll(trimmed).toList()
         if (matches.isNotEmpty()) {
             val text = trimmed.replace(timestampPattern, "").trim()
             for (match in matches) {
-                val minOrHour = match.groupValues[1].toLongOrNull() ?: 0L
-                val secOrMin = match.groupValues[2].toLongOrNull() ?: 0L
+                val minutes = match.groupValues[1].toLongOrNull() ?: 0L
+                val seconds = match.groupValues[2].toLongOrNull() ?: 0L
                 val fractionStr = match.groupValues[3]
                 val fractionMs = when (fractionStr.length) {
                     0 -> 0L
@@ -935,8 +1110,9 @@ fun parseLyrics(lyricsText: String, songDurationMs: Long = 0L): List<LyricLine> 
                     3 -> fractionStr.toLongOrNull() ?: 0L
                     else -> fractionStr.take(3).toLongOrNull() ?: 0L
                 }
-                val totalMs = (minOrHour * 60L + secOrMin) * 1000L + fractionMs
-                result.add(LyricLine(totalMs, text.ifEmpty { "..." }))
+                val rawMs = (minutes * 60L + seconds) * 1000L + fractionMs
+                val adjustedMs = (rawMs - offsetMs).coerceAtLeast(0L)
+                result.add(LyricLine(adjustedMs, text.ifEmpty { "···" }))
             }
         } else {
             unTimedLines.add(trimmed)
@@ -948,10 +1124,24 @@ fun parseLyrics(lyricsText: String, songDurationMs: Long = 0L): List<LyricLine> 
     }
 
     if (unTimedLines.isNotEmpty()) {
-        val totalMs = if (songDurationMs > 10000L) songDurationMs else (unTimedLines.size * 5000L)
-        val stepMs = (totalMs / (unTimedLines.size + 1)).coerceAtLeast(3000L)
+        val effectiveDurationMs = if (songDurationMs > 10_000L) {
+            songDurationMs
+        } else {
+            unTimedLines.size * 4_000L
+        }
+        val introOffsetMs = (effectiveDurationMs * 0.04f).toLong().coerceAtMost(8_000L)
+        val outroBufferMs = (effectiveDurationMs * 0.06f).toLong().coerceAtMost(10_000L)
+        val singableWindowMs = (effectiveDurationMs - introOffsetMs - outroBufferMs)
+            .coerceAtLeast(unTimedLines.size * 1_000L)
+
+        val weights = unTimedLines.map { line -> (line.length.coerceIn(10, 75) + 18).toDouble() }
+        val totalWeight = weights.sum().coerceAtLeast(1.0)
+
+        var elapsed = introOffsetMs.toDouble()
         return unTimedLines.mapIndexed { idx, text ->
-            LyricLine(idx * stepMs, text)
+            val ts = elapsed.toLong()
+            elapsed += (weights[idx] / totalWeight) * singableWindowMs
+            LyricLine(ts, text)
         }
     }
 

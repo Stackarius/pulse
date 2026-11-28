@@ -29,15 +29,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Send
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -167,7 +170,7 @@ fun VoiceCommandBottomSheet(
                             .testTag("voice_tts_toggle_button")
                     ) {
                         Icon(
-                            imageVector = if (isTtsEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                            imageVector = if (isTtsEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
                             contentDescription = if (isTtsEnabled) "Mute Voice Feedback" else "Enable Voice Feedback",
                             tint = if (isTtsEnabled) fgColor else mutedColor,
                             modifier = Modifier.size(20.dp)
@@ -240,7 +243,7 @@ fun VoiceCommandBottomSheet(
                         .background(MaterialTheme.colorScheme.primary)
                         .clickable {
                             if (isListening) {
-                                voiceManager.stopListening()
+                                voiceManager.finishListening()
                             } else {
                                 val hasPermission = ContextCompat.checkSelfPermission(
                                     context,
@@ -258,7 +261,7 @@ fun VoiceCommandBottomSheet(
                 ) {
                     Icon(
                         imageVector = if (isListening) Icons.Default.GraphicEq else Icons.Default.Mic,
-                        contentDescription = if (isListening) "Listening..." else "Tap to Speak",
+                        contentDescription = if (isListening) "Finish listening" else "Tap to Speak",
                         tint = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier.size(34.dp)
                     )
@@ -285,12 +288,18 @@ fun VoiceCommandBottomSheet(
 
                 is VoiceState.Listening -> {
                     Text(
-                        text = "Listening...",
+                        text = if (state.isSpeechDetected) "Hearing you..." else "Listening...",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = fgColor
                     )
-                    if (state.partialText.isNotBlank() && state.partialText != "Listening...") {
+                    Text(
+                        text = "Speak clearly · Tap mic when done",
+                        fontSize = 11.5.sp,
+                        color = mutedColor,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                    if (state.partialText.isNotBlank()) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -323,7 +332,7 @@ fun VoiceCommandBottomSheet(
                             strokeWidth = 2.dp
                         )
                         Text(
-                            text = "Executing: “${state.spokenText}”",
+                            text = if (state.spokenText.isNotBlank()) "Executing: “${state.spokenText}”" else "Processing speech...",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = fgColor
@@ -563,6 +572,15 @@ fun VoiceCommandBottomSheet(
                     modifier = Modifier
                         .weight(1f)
                         .testTag("voice_manual_text_field"),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (manualTextInput.isNotBlank()) {
+                                voiceManager.executeVoiceCommand(manualTextInput)
+                                manualTextInput = ""
+                            }
+                        }
+                    ),
                     singleLine = true
                 )
 
@@ -578,7 +596,7 @@ fun VoiceCommandBottomSheet(
                             .testTag("voice_manual_send_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Send,
+                            imageVector = Icons.AutoMirrored.Filled.Send,
                             contentDescription = "Send Command",
                             tint = MaterialTheme.colorScheme.onPrimary,
                             modifier = Modifier.size(18.dp)
