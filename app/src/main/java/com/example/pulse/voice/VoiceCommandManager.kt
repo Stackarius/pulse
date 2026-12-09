@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -32,9 +33,13 @@ sealed interface VoiceState {
         val spokenText: String,
         val command: VoiceCommand,
         val responseText: String,
-        val matchedTrack: Track? = null
+        val matchedTrack: Track? = null,
+        val alternatives: List<String> = emptyList()
     ) : VoiceState
-    data class Error(val message: String) : VoiceState
+    data class Error(
+        val message: String,
+        val lastPartialText: String = ""
+    ) : VoiceState
 }
 
 class VoiceCommandManager(
@@ -43,7 +48,9 @@ class VoiceCommandManager(
     private val musicRepository: MusicRepository,
     private val tracksProvider: () -> List<Track>,
     private val playlistsProvider: () -> List<Playlist>,
-    private val onNavigateToScreen: (String) -> Unit = {}
+    private val onNavigateToScreen: (String) -> Unit = {},
+    private val onOpenWrapped: (Boolean) -> Unit = {},
+    private val onToggleLyrics: () -> Unit = {}
 ) {
     private val tag = "VoiceCommandManager"
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -106,8 +113,8 @@ class VoiceCommandManager(
 
         startupJob = scope.launch {
             if (pausedMusic) {
-                // Brief settle window so speaker output stops before opening mic capture
-                delay(120L)
+                // Allow device/Bluetooth audio buffer to settle so opening words aren't clipped
+                delay(220L)
             }
             if (_voiceState.value !is VoiceState.Listening) return@launch
 
@@ -123,11 +130,18 @@ class VoiceCommandManager(
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
                     putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 10)
                     putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1750L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1150L)
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val biasingHints = buildSpeechBiasingHints()
+                        if (biasingHints.isNotEmpty()) {
+                            putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, biasingHints)
+                        }
+                    }
                 }
 
                 speechRecognizer?.startListening(intent)
@@ -137,6 +151,25 @@ class VoiceCommandManager(
                 _voiceState.value = VoiceState.Error("Failed to start microphone: ${e.message}")
             }
         }
+    }
+
+    private fun buildSpeechBiasingHints(): ArrayList<String> {
+        val hints = linkedSetOf(
+            "pause", "resume", "next track", "previous track", "shuffle on", "shuffle off",
+            "repeat one", "repeat all", "monthly wrap", "yearly wrap", "music wrapped",
+            "show lyrics", "set point A", "set point B", "clear loop", "bass boost"
+        )
+        val tracks = tracksProvider()
+        tracks.sortedByDescending { it.playCount }.take(25).forEach { track ->
+            if (track.title.length in 2..40) hints.add(track.title)
+            if (track.artist.length in 2..35 && !track.artist.equals("Unknown Artist", ignoreCase = true)) {
+                hints.add(track.artist)
+            }
+        }
+        playlistsProvider().take(12).forEach { playlist ->
+            if (playlist.name.length in 2..35) hints.add(playlist.name)
+        }
+        return ArrayList(hints.take(64))
     }
 
     /**
@@ -227,12 +260,12 @@ class VoiceCommandManager(
             }
 
             override fun onError(error: Int) {
+                val rescuedPartial = lastPartialTranscript.trim()
                 if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
-                    lastPartialTranscript.isNotBlank()
+                    rescuedPartial.isNotBlank()
                 ) {
-                    val rescued = lastPartialTranscript
                     lastPartialTranscript = ""
-                    executeVoiceCandidates(listOf(rescued))
+                    executeVoiceCandidates(listOf(rescuedPartial))
                     return
                 }
 
@@ -241,16 +274,16 @@ class VoiceCommandManager(
                     SpeechRecognizer.ERROR_CLIENT -> "Voice session interrupted. Tap the mic to try again."
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required"
                     SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during speech recognition"
-                    SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap the mic and speak clearly, or type below."
+                    SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that clearly. Tap the mic to try again or edit below."
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer busy. Tap the mic again in a moment."
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard. Tap the mic and speak right away."
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard. Tap the mic and speak clearly."
                     else -> "Speech recognition error ($error)"
                 }
                 Log.w(tag, "SpeechRecognizer error: $errorMsg")
                 destroyRecognizer()
                 lastPartialTranscript = ""
                 restorePlaybackIfNeeded()
-                _voiceState.value = VoiceState.Error(errorMsg)
+                _voiceState.value = VoiceState.Error(errorMsg, lastPartialText = rescuedPartial)
             }
 
             override fun onResults(results: Bundle?) {
@@ -260,10 +293,12 @@ class VoiceCommandManager(
                     ?.filter { it.isNotBlank() }
                     .orEmpty()
 
-                val candidates = when {
-                    matches.isNotEmpty() -> matches
-                    lastPartialTranscript.isNotBlank() -> listOf(lastPartialTranscript)
-                    else -> emptyList()
+                val rescued = lastPartialTranscript.trim()
+                val candidates = buildList {
+                    addAll(matches)
+                    if (rescued.isNotBlank() && matches.none { it.equals(rescued, ignoreCase = true) }) {
+                        add(rescued)
+                    }
                 }
                 lastPartialTranscript = ""
 
@@ -307,7 +342,12 @@ class VoiceCommandManager(
         startupJob?.cancel()
         destroyRecognizer()
 
-        val initialDisplay = candidates.firstOrNull().orEmpty()
+        val cleanedCandidates = candidates
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase(Locale.getDefault()) }
+
+        val initialDisplay = cleanedCandidates.firstOrNull().orEmpty()
         if (initialDisplay.isBlank()) return
 
         _voiceState.value = VoiceState.Processing(initialDisplay)
@@ -317,7 +357,7 @@ class VoiceCommandManager(
             val playlists = playlistsProvider()
 
             val (chosenText, command) = VoiceCommandParser.parseBestCandidate(
-                candidates = candidates,
+                candidates = cleanedCandidates,
                 tracks = tracks,
                 playlists = playlists
             )
@@ -326,11 +366,16 @@ class VoiceCommandManager(
 
             handlePostCommandPlayback(command, result.isSuccess)
 
+            val otherHypotheses = cleanedCandidates
+                .filterNot { it.equals(chosenText, ignoreCase = true) }
+                .take(3)
+
             _voiceState.value = VoiceState.Success(
                 spokenText = chosenText,
                 command = command,
                 responseText = result.feedbackMessage,
-                matchedTrack = result.targetTrack
+                matchedTrack = result.targetTrack,
+                alternatives = otherHypotheses
             )
 
             if (_isTtsEnabled.value) {
@@ -343,7 +388,17 @@ class VoiceCommandManager(
 
     private fun handlePostCommandPlayback(command: VoiceCommand, isSuccess: Boolean) {
         if (!wasPlayingBeforeListening) return
-        val shouldStayPausedOrChanged = when (command) {
+        val shouldStayPausedOrChanged = commandPausesOrReplacesPlayback(command, isSuccess)
+
+        if (shouldStayPausedOrChanged) {
+            wasPlayingBeforeListening = false
+        } else {
+            restorePlaybackIfNeeded()
+        }
+    }
+
+    private fun commandPausesOrReplacesPlayback(command: VoiceCommand, isSuccess: Boolean): Boolean {
+        return when (command) {
             is VoiceCommand.Pause -> true
             is VoiceCommand.Resume,
             is VoiceCommand.Next,
@@ -352,14 +407,10 @@ class VoiceCommandManager(
             is VoiceCommand.PlayTrack,
             is VoiceCommand.PlayArtist,
             is VoiceCommand.PlayAlbum,
-            is VoiceCommand.PlayPlaylist -> isSuccess
+            is VoiceCommand.PlayPlaylist,
+            is VoiceCommand.PlaySmartCollection -> isSuccess
+            is VoiceCommand.CompoundCommand -> command.steps.any { commandPausesOrReplacesPlayback(it, isSuccess) }
             else -> false
-        }
-
-        if (shouldStayPausedOrChanged) {
-            wasPlayingBeforeListening = false
-        } else {
-            restorePlaybackIfNeeded()
         }
     }
 
@@ -370,6 +421,22 @@ class VoiceCommandManager(
         playlists: List<Playlist>
     ): VoiceExecutionResult {
         return when (command) {
+            is VoiceCommand.CompoundCommand -> {
+                val results = mutableListOf<VoiceExecutionResult>()
+                for (step in command.steps) {
+                    results.add(executeCommandInternal(step, rawText, tracks, playlists))
+                }
+                val combinedMessage = results.joinToString(" · ") { it.feedbackMessage }
+                val targetTrack = results.lastOrNull { it.targetTrack != null }?.targetTrack
+                VoiceExecutionResult(
+                    command = command,
+                    spokenText = rawText,
+                    feedbackMessage = combinedMessage,
+                    isSuccess = results.any { it.isSuccess },
+                    targetTrack = targetTrack
+                )
+            }
+
             is VoiceCommand.Resume -> {
                 playbackConnection.play()
                 VoiceExecutionResult(command, rawText, "Resumed playback")
@@ -479,6 +546,21 @@ class VoiceCommandManager(
                 }
             }
 
+            is VoiceCommand.PlaySmartCollection -> {
+                val selected = when (command.kind) {
+                    "MOST_PLAYED" -> tracks.filter { it.playCount > 0 }.sortedByDescending { it.playCount }
+                    else -> tracks.filter { it.lastPlayed > 0L }.sortedByDescending { it.lastPlayed }
+                }
+                if (selected.isNotEmpty()) {
+                    val first = selected.first()
+                    playbackConnection.playTrack(first, selected)
+                    val label = if (command.kind == "MOST_PLAYED") "most played" else "recently played"
+                    VoiceExecutionResult(command, rawText, "Playing $label songs (${selected.size} tracks)", targetTrack = first)
+                } else {
+                    VoiceExecutionResult(command, rawText, "No listening history recorded yet", isSuccess = false)
+                }
+            }
+
             is VoiceCommand.Search -> {
                 onNavigateToScreen("Search:${command.query}")
                 VoiceExecutionResult(command, rawText, "Searching library for '${command.query}'")
@@ -517,6 +599,23 @@ class VoiceCommandManager(
             is VoiceCommand.SetPlaybackSpeed -> {
                 playbackConnection.setPlaybackSpeed(command.speed)
                 VoiceExecutionResult(command, rawText, "Playback speed set to ${command.speed}x")
+            }
+
+            is VoiceCommand.SetAbLoop -> {
+                when (command.action) {
+                    AbLoopVoiceAction.SET_A -> {
+                        playbackConnection.setLoopPointA()
+                        VoiceExecutionResult(command, rawText, "Set A–B loop start point A")
+                    }
+                    AbLoopVoiceAction.SET_B -> {
+                        playbackConnection.setLoopPointB()
+                        VoiceExecutionResult(command, rawText, "Set A–B loop end point B")
+                    }
+                    AbLoopVoiceAction.CLEAR -> {
+                        playbackConnection.clearAbLoop()
+                        VoiceExecutionResult(command, rawText, "Cleared A–B loop")
+                    }
+                }
             }
 
             is VoiceCommand.SetBassBoost -> {
@@ -559,6 +658,11 @@ class VoiceCommandManager(
                 VoiceExecutionResult(command, rawText, "Sleep timer cancelled")
             }
 
+            is VoiceCommand.ToggleLyrics -> {
+                onToggleLyrics()
+                VoiceExecutionResult(command, rawText, "Toggling lyrics view")
+            }
+
             is VoiceCommand.WhatIsPlaying -> {
                 val current = playbackConnection.currentTrack.value
                 if (current != null) {
@@ -573,11 +677,17 @@ class VoiceCommandManager(
                 VoiceExecutionResult(command, rawText, "Opening ${command.destination}")
             }
 
+            is VoiceCommand.OpenWrapped -> {
+                onOpenWrapped(command.isAnnual)
+                val periodLabel = if (command.isAnnual) "yearly" else "monthly"
+                VoiceExecutionResult(command, rawText, "Opening your $periodLabel Music Wrapped")
+            }
+
             is VoiceCommand.Unknown -> {
                 VoiceExecutionResult(
                     command,
                     rawText,
-                    "Sorry, I didn't recognize '$rawText'. Try 'Play [Song]', 'Pause', 'Shuffle on', or 'Sleep in 15 min'.",
+                    "Didn't catch '$rawText'. Tap Edit below to tweak a word or say 'Play [Song]', 'Shuffle on and play favorites', or 'Show monthly wrap'.",
                     isSuccess = false
                 )
             }

@@ -66,6 +66,7 @@ fun SettingsScreen(
     val isDarkTheme by viewModel.isDarkTheme.collectAsState()
     val playtimeStats by viewModel.playtimeStats.collectAsState()
     val isResumePlaybackEnabled by playbackConnection.isResumePlaybackEnabled.collectAsState()
+    val isVolumeNormalizationEnabled by playbackConnection.isVolumeNormalizationEnabled.collectAsState()
     val minDurationSeconds by viewModel.minTrackDurationSeconds.collectAsState()
     val blacklistedFolders by viewModel.blacklistedFolders.collectAsState()
 
@@ -150,6 +151,13 @@ fun SettingsScreen(
                     modifier = Modifier.weight(1f)
                 )
             }
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+            SettingsLinkRow(
+                title = "Music Wrapped",
+                subtitle = "Monthly & yearly listening recaps",
+                onClick = { viewModel.openWrapped() },
+                modifier = Modifier.testTag("settings_wrapped_row")
+            )
         }
 
         // Background Scanner & Lyrics Sync
@@ -516,6 +524,35 @@ fun SettingsScreen(
 
             HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
 
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Volume Normalization", color = MaterialTheme.colorScheme.onBackground, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Balance loudness evenly across local tracks",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
+                Switch(
+                    checked = isVolumeNormalizationEnabled,
+                    onCheckedChange = { playbackConnection.setVolumeNormalizationEnabled(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                        checkedTrackColor = MaterialTheme.colorScheme.primary,
+                        uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        uncheckedTrackColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        uncheckedBorderColor = MaterialTheme.colorScheme.outline
+                    ),
+                    modifier = Modifier.testTag("settings_volume_norm_switch")
+                )
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+
             val durationSummary = if (minDurationSeconds > 0) "Min ${minDurationSeconds}s" else "All lengths"
             val folderSummary = if (blacklistedFolders.isNotEmpty()) "${blacklistedFolders.size} excluded" else "All folders"
             SettingsLinkRow(
@@ -577,8 +614,9 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "\"Play [Title]\" · \"Pause\" · \"Next song\" · \"Shuffle on\"\n" +
-                        "\"Fast forward 30 seconds\" · \"Preset rock\" · \"Sleep timer 20 minutes\"",
+                    text = "\"Play [Title]\" · \"Pause\" · \"Set point A\" · \"Show lyrics\"\n" +
+                        "\"Show monthly wrap\" · \"Show yearly wrap\"\n" +
+                        "\"Shuffle on and play favorites\" · \"Preset rock\"",
                     fontSize = 11.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 16.sp

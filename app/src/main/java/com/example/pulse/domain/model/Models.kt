@@ -81,7 +81,14 @@ data class MusicWrapped(
     val personalityDescription: String,
     val personalityBadgeEmoji: String,
     val peakListeningHour: String,
-    val replayIndexScore: Int
+    val replayIndexScore: Int,
+    val uniqueTracksCount: Int = 0,
+    val activeDaysCount: Int = 0,
+    val topAlbum: String = "—",
+    val periodSubtitle: String = "",
+    val currentStreakDays: Int = 0,
+    val longestStreakDays: Int = 0,
+    val milestones: List<String> = emptyList()
 )
 
 data class RecognizedTrack(

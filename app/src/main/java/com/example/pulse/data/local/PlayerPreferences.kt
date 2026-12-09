@@ -32,6 +32,9 @@ class PlayerPreferences(private val context: Context) {
         private val LAST_PLAYED_POSITION_MS_KEY = longPreferencesKey("last_played_position_ms")
         private val LAST_QUEUE_TRACK_IDS_KEY = stringPreferencesKey("last_queue_track_ids")
         private val TRACK_RESUME_POSITIONS_KEY = stringPreferencesKey("track_resume_positions")
+
+        // Audio Consistency
+        private val VOLUME_NORMALIZATION_ENABLED_KEY = booleanPreferencesKey("volume_normalization_enabled")
     }
 
     val isCrossfadeEnabled: Flow<Boolean> = context.playerDataStore.data
@@ -68,6 +71,9 @@ class PlayerPreferences(private val context: Context) {
 
     val trackResumePositions: Flow<Map<Long, Long>> = context.playerDataStore.data
         .map { prefs -> parseResumePositions(prefs[TRACK_RESUME_POSITIONS_KEY]) }
+
+    val isVolumeNormalizationEnabled: Flow<Boolean> = context.playerDataStore.data
+        .map { prefs -> prefs[VOLUME_NORMALIZATION_ENABLED_KEY] ?: false }
 
     suspend fun setCrossfadeEnabled(enabled: Boolean) {
         context.playerDataStore.edit { prefs ->
@@ -156,6 +162,12 @@ class PlayerPreferences(private val context: Context) {
             if (existing.remove(trackId) != null) {
                 prefs[TRACK_RESUME_POSITIONS_KEY] = serializeResumePositions(existing)
             }
+        }
+    }
+
+    suspend fun setVolumeNormalizationEnabled(enabled: Boolean) {
+        context.playerDataStore.edit { prefs ->
+            prefs[VOLUME_NORMALIZATION_ENABLED_KEY] = enabled
         }
     }
 

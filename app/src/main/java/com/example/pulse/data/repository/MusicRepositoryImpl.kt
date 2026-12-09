@@ -258,67 +258,311 @@ class MusicRepositoryImpl(
     }
 
     override suspend fun getMusicWrapped(isAnnual: Boolean, year: Int, monthIndex: Int?): MusicWrapped = withContext(Dispatchers.IO) {
-        val topPlayedEntities = trackDao.getTopPlayedTracks(10)
-        val allEntities = trackDao.getTopPlayedTracks(50) // or fallback
-        val topArtistsRaw = trackDao.getTopArtistsByPlays(5)
-
-        val monthNames = listOf("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
-        val currentMonthName = if (monthIndex != null && monthIndex in 0..11) monthNames[monthIndex] else "August"
-
+        val monthNames = listOf(
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December"
+        )
+        val safeMonthIndex = (monthIndex ?: Calendar.getInstance().get(Calendar.MONTH)).coerceIn(0, 11)
+        val currentMonthName = monthNames[safeMonthIndex]
         val periodTitle = if (isAnnual) "$year Annual Wrapped" else "$currentMonthName $year Wrapped"
+        val periodSubtitle = if (isAnnual) {
+            "Full Year · Jan – Dec $year"
+        } else {
+            "Monthly Recap · $currentMonthName $year"
+        }
 
-        val topTracks = topPlayedEntities.map { it.toDomain() }
+        val startCal = Calendar.getInstance().apply {
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, if (isAnnual) Calendar.JANUARY else safeMonthIndex)
+            set(Calendar.DAY_OF_MONTH, 1)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val endCal = (startCal.clone() as Calendar).apply {
+            if (isAnnual) {
+                add(Calendar.YEAR, 1)
+            } else {
+                add(Calendar.MONTH, 1)
+            }
+            add(Calendar.MILLISECOND, -1)
+        }
 
-        val topArtists = topArtistsRaw.map {
-            val sampleArt = topTracks.find { t -> t.artist.equals(it.artist, ignoreCase = true) }?.albumArtUri
-            ArtistPlayStat(
-                artist = it.artist,
-                totalPlays = it.totalPlays,
-                trackCount = it.trackCount,
-                sampleArtwork = sampleArt
+        val events = playlistDao.getHistoryEventsInRange(startCal.timeInMillis, endCal.timeInMillis)
+        if (events.isEmpty()) {
+            return@withContext MusicWrapped(
+                periodTitle = periodTitle,
+                isAnnual = isAnnual,
+                year = year,
+                monthName = if (!isAnnual) currentMonthName else null,
+                totalMinutesListened = 0,
+                totalTracksPlayed = 0,
+                topTracks = emptyList(),
+                topArtists = emptyList(),
+                topVibes = emptyList(),
+                personalityTitle = "No Listening Data",
+                personalityDescription = if (isAnnual) {
+                    "No tracks were logged during $year yet. Play music to build your annual recap."
+                } else {
+                    "No tracks were logged in $currentMonthName $year yet."
+                },
+                personalityBadgeEmoji = "—",
+                peakListeningHour = "—",
+                replayIndexScore = 0,
+                uniqueTracksCount = 0,
+                activeDaysCount = 0,
+                topAlbum = "—",
+                periodSubtitle = periodSubtitle
             )
         }
 
-        val totalPlaysCalculated = topTracks.sumOf { it.playCount }
-        val totalMinutes = if (isAnnual) (totalPlaysCalculated * 3.4).toInt() else (totalPlaysCalculated * 1.8).toInt()
-
-        // Musical Vibes & Personality Archetype
-        val topArtistName = topArtists.firstOrNull()?.artist ?: "Unknown"
-        val (personalityTitle, personalityDesc, personalityEmoji) = when {
-            topArtistName.contains("Synth", ignoreCase = true) || topTracks.any { it.title.contains("Skyline", true) } ->
-                Triple("The Midnight Synth Voyager", "You thrive in neon-soaked frequencies, traversing cybernetic dreamscapes and nocturnal rhythms.", "🌌")
-            topArtistName.contains("Lofi", ignoreCase = true) || topTracks.any { it.title.contains("Dream", true) } ->
-                Triple("The Deep Focus Alchemist", "Your music is your sanctuary of flow. Smooth textures, warm sub-bass, and infinite chill guide your mind.", "⚡")
-            topArtistName.contains("Rain", ignoreCase = true) || topTracks.any { it.title.contains("Breeze", true) } ->
-                Triple("The Nocturnal Atmosphere Seeker", "You appreciate deep soundscapes and organic harmonies that paint intimate acoustic worlds.", "🌧️")
-            else ->
-                Triple("The High-Fidelity Purist", "You have an eclectic ear for sonic depth, crisp master tracks, and boundary-pushing audio fidelity.", "🎧")
+        val trackCache = mutableMapOf<Long, Track>()
+        for (trackId in events.map { it.trackId }.distinct()) {
+            trackDao.getTrackById(trackId)?.toDomain()?.let { trackCache[trackId] = it }
         }
 
-        val topVibes = listOf(
-            "Neon Synthwave & Retrowave",
-            "Midnight Lo-Fi Chill",
-            "Cyber Ambient Flow",
-            "Acoustic Deep Resonance",
-            "Dynamic Bassline Rhythm"
-        )
+        val validEvents = events.filter { trackCache.containsKey(it.trackId) }
+        if (validEvents.isEmpty()) {
+            return@withContext MusicWrapped(
+                periodTitle = periodTitle,
+                isAnnual = isAnnual,
+                year = year,
+                monthName = if (!isAnnual) currentMonthName else null,
+                totalMinutesListened = 0,
+                totalTracksPlayed = 0,
+                topTracks = emptyList(),
+                topArtists = emptyList(),
+                topVibes = emptyList(),
+                personalityTitle = "No Listening Data",
+                personalityDescription = "Recorded plays reference tracks no longer in your library.",
+                personalityBadgeEmoji = "—",
+                peakListeningHour = "—",
+                replayIndexScore = 0,
+                uniqueTracksCount = 0,
+                activeDaysCount = 0,
+                topAlbum = "—",
+                periodSubtitle = periodSubtitle
+            )
+        }
+
+        val playCountByTrack = mutableMapOf<Long, Int>()
+        val lastPlayedByTrack = mutableMapOf<Long, Long>()
+        val activeDays = mutableSetOf<String>()
+        val hourCounts = IntArray(24)
+        var totalDurationMs = 0L
+
+        val eventCal = Calendar.getInstance()
+        for (event in validEvents) {
+            val track = trackCache[event.trackId] ?: continue
+            playCountByTrack[event.trackId] = (playCountByTrack[event.trackId] ?: 0) + 1
+            val prevTs = lastPlayedByTrack[event.trackId] ?: 0L
+            if (event.timestamp > prevTs) {
+                lastPlayedByTrack[event.trackId] = event.timestamp
+            }
+            totalDurationMs += track.duration.coerceAtLeast(0L)
+
+            eventCal.timeInMillis = event.timestamp
+            hourCounts[eventCal.get(Calendar.HOUR_OF_DAY)]++
+            activeDays.add("${eventCal.get(Calendar.YEAR)}-${eventCal.get(Calendar.DAY_OF_YEAR)}")
+        }
+
+        val totalTracksPlayed = validEvents.size
+        val uniqueTracksCount = playCountByTrack.size
+        val totalMinutesListened = ((totalDurationMs / 60_000L).toInt()).let { mins ->
+            if (mins == 0 && totalTracksPlayed > 0) 1 else mins
+        }
+
+        val topTracks = playCountByTrack.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<Long, Int>> { it.value }
+                    .thenByDescending { lastPlayedByTrack[it.key] ?: 0L }
+            )
+            .take(5)
+            .mapNotNull { (trackId, periodPlays) ->
+                trackCache[trackId]?.copy(playCount = periodPlays)
+            }
+
+        val artistPlayCounts = mutableMapOf<String, Int>()
+        val artistTrackIds = mutableMapOf<String, MutableSet<Long>>()
+        val artistArtwork = mutableMapOf<String, String?>()
+        val albumPlayCounts = mutableMapOf<String, Int>()
+
+        for (event in validEvents) {
+            val track = trackCache[event.trackId] ?: continue
+            val artistName = track.artist.ifBlank { "Unknown Artist" }
+            artistPlayCounts[artistName] = (artistPlayCounts[artistName] ?: 0) + 1
+            artistTrackIds.getOrPut(artistName) { mutableSetOf() }.add(track.id)
+            if (artistArtwork[artistName] == null && !track.albumArtUri.isNullOrBlank()) {
+                artistArtwork[artistName] = track.albumArtUri
+            }
+            val albumName = track.album.takeIf { it.isNotBlank() && !it.equals("Unknown Album", ignoreCase = true) }
+            if (albumName != null) {
+                albumPlayCounts[albumName] = (albumPlayCounts[albumName] ?: 0) + 1
+            }
+        }
+
+        val topArtists = artistPlayCounts.entries
+            .sortedByDescending { it.value }
+            .take(5)
+            .map { (artist, plays) ->
+                ArtistPlayStat(
+                    artist = artist,
+                    totalPlays = plays,
+                    trackCount = artistTrackIds[artist]?.size ?: 1,
+                    sampleArtwork = artistArtwork[artist]
+                )
+            }
+
+        val topAlbum = albumPlayCounts.maxByOrNull { it.value }?.key ?: "—"
+
+        val peakHour = hourCounts.indices.maxByOrNull { hourCounts[it] } ?: 12
+        val peakHourLabel = formatHourAmPm(peakHour)
+        val peakDaypart = when (peakHour) {
+            in 5..11 -> "Morning"
+            in 12..16 -> "Afternoon"
+            in 17..20 -> "Evening"
+            else -> "Late Night"
+        }
+        val peakListeningHour = "$peakDaypart · $peakHourLabel"
+
+        val replayIndexScore = when {
+            totalTracksPlayed <= 1 -> 15
+            else -> (((1.0 - uniqueTracksCount.toDouble() / totalTracksPlayed.toDouble()) * 100.0)
+                .toInt()).coerceIn(8, 100)
+        }
+
+        val avgDurationSec = (totalDurationMs / totalTracksPlayed / 1000L).toInt()
+        val (personalityTitle, personalityDesc, personalityEmoji) = when {
+            replayIndexScore >= 55 -> Triple(
+                "The Devoted Repeater",
+                "When a track resonates, you lock in. ${topTracks.firstOrNull()?.title ?: "Your top song"} anchored your ${if (isAnnual) "year" else "month"} with $replayIndexScore% replay focus.",
+                "∞"
+            )
+            peakHour >= 21 || peakHour <= 4 -> Triple(
+                "The Night Owl Listener",
+                "Your listening peaks around $peakHourLabel, turning late hours into focused monochrome sessions.",
+                "☾"
+            )
+            uniqueTracksCount >= 12 && replayIndexScore < 30 -> Triple(
+                "The Catalog Explorer",
+                "Across $uniqueTracksCount distinct tracks in ${activeDays.size} active days, you kept your queue constantly moving.",
+                "◎"
+            )
+            peakHour in 5..11 -> Triple(
+                "The Morning Ritualist",
+                "You open the day with sound, averaging most of your plays around $peakHourLabel.",
+                "☀"
+            )
+            else -> Triple(
+                "The Steady Curator",
+                "Balanced rotation across ${topArtists.size} key artists and $totalMinutesListened minutes of local audio.",
+                "◈"
+            )
+        }
+
+        val vibes = buildList {
+            add("$peakDaypart Sessions ($peakHourLabel)")
+            if (replayIndexScore >= 45) add("Heavy On-Repeat Rotation") else add("Broad Library Discovery")
+            if (avgDurationSec >= 270) add("Long-Form Extended Cuts") else if (avgDurationSec > 0) add("Tight Focused Singles")
+            topArtists.firstOrNull()?.let { add("${it.artist} Spotlight") }
+            if (topAlbum != "—") add("Album · $topAlbum")
+        }.take(5)
+
+        val (currentStreak, longestStreak) = computeListeningStreaks(playlistDao.getAllHistoryTimestamps())
+
+        val milestones = buildList {
+            if (longestStreak >= 7) add("$longestStreak-Day Listening Streak")
+            else if (longestStreak >= 3) add("$longestStreak-Day Consistency Run")
+            if (totalMinutesListened >= 600) add("10+ Hours Listened")
+            else if (totalMinutesListened >= 120) add("${totalMinutesListened / 60}h+ Audio Immersion")
+            if (totalTracksPlayed >= 100) add("100+ Plays Milestone")
+            else if (totalTracksPlayed >= 25) add("25+ Plays Milestone")
+            if (uniqueTracksCount >= 20) add("$uniqueTracksCount Unique Tracks Explored")
+            if (replayIndexScore >= 60) add("Ultra-Focused Replay Club")
+        }.take(4)
 
         MusicWrapped(
             periodTitle = periodTitle,
             isAnnual = isAnnual,
             year = year,
             monthName = if (!isAnnual) currentMonthName else null,
-            totalMinutesListened = totalMinutes,
-            totalTracksPlayed = totalPlaysCalculated,
+            totalMinutesListened = totalMinutesListened,
+            totalTracksPlayed = totalTracksPlayed,
             topTracks = topTracks,
             topArtists = topArtists,
-            topVibes = topVibes,
+            topVibes = vibes,
             personalityTitle = personalityTitle,
             personalityDescription = personalityDesc,
             personalityBadgeEmoji = personalityEmoji,
-            peakListeningHour = "Late Night (11:00 PM – 2:30 AM)",
-            replayIndexScore = 94
+            peakListeningHour = peakListeningHour,
+            replayIndexScore = replayIndexScore,
+            uniqueTracksCount = uniqueTracksCount,
+            activeDaysCount = activeDays.size,
+            topAlbum = topAlbum,
+            periodSubtitle = periodSubtitle,
+            currentStreakDays = currentStreak,
+            longestStreakDays = longestStreak,
+            milestones = milestones
         )
+    }
+
+    private fun computeListeningStreaks(timestamps: List<Long>): Pair<Int, Int> {
+        if (timestamps.isEmpty()) return 0 to 0
+        val cal = Calendar.getInstance()
+        val epochDays = timestamps.map { ts ->
+            cal.timeInMillis = ts
+            // Normalize to local midnight day number
+            cal.set(Calendar.HOUR_OF_DAY, 0)
+            cal.set(Calendar.MINUTE, 0)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            (cal.timeInMillis / 86_400_000L)
+        }.distinct().sorted()
+
+        if (epochDays.isEmpty()) return 0 to 0
+
+        var longest = 1
+        var running = 1
+        for (i in 1 until epochDays.size) {
+            if (epochDays[i] == epochDays[i - 1] + 1L) {
+                running++
+                if (running > longest) longest = running
+            } else {
+                running = 1
+            }
+        }
+
+        // Current streak counts backwards from today (or yesterday if not yet played today)
+        val todayCal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val todayDay = todayCal.timeInMillis / 86_400_000L
+        val lastPlayedDay = epochDays.last()
+        val current = if (lastPlayedDay >= todayDay - 1L) {
+            var c = 1
+            for (i in epochDays.lastIndex downTo 1) {
+                if (epochDays[i] - epochDays[i - 1] == 1L) c++ else break
+            }
+            c
+        } else {
+            0
+        }
+
+        return current to longest
+    }
+
+    private fun formatHourAmPm(hour24: Int): String {
+        val h = hour24.coerceIn(0, 23)
+        return when {
+            h == 0 -> "12 AM"
+            h < 12 -> "$h AM"
+            h == 12 -> "12 PM"
+            else -> "${h - 12} PM"
+        }
     }
 
     override suspend fun scanLocalMusic(): Result<Int> = withContext(Dispatchers.IO) {

@@ -16,10 +16,14 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +49,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lyrics
@@ -53,6 +58,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
@@ -105,9 +111,12 @@ import com.example.pulse.playback.PlaybackConnection
 import com.example.pulse.ui.components.DynamicBlurredBackdrop
 import com.example.pulse.ui.components.EqualizerBottomSheet
 import com.example.pulse.ui.components.QueueBottomSheet
+import com.example.pulse.ui.share.ShareCardGenerator
 import com.example.pulse.ui.viewmodels.MainViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -142,18 +151,23 @@ fun PlayerScreen(
     var showEqualizerSheet by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
 
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri?.let {
-            try {
-                context.contentResolver.openInputStream(it)?.use { inputStream ->
-                    val content = inputStream.bufferedReader().use { reader -> reader.readText() }
-                    fileLyricText = content
-                }
-            } catch (e: Exception) {
-                Toast.makeText(context, "Failed to read file: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
+    val isDarkTheme = viewModel?.isDarkTheme?.collectAsState()?.value ?: true
+    val playerScope = rememberCoroutineScope()
+    var showFavoriteBurst by remember { mutableStateOf(false) }
+
+    val lyricsToggleSignal = viewModel?.lyricsToggleSignal?.collectAsState()?.value ?: 0
+    var lastHandledLyricsSignal by remember { mutableStateOf(lyricsToggleSignal) }
+    LaunchedEffect(lyricsToggleSignal) {
+        if (lyricsToggleSignal > lastHandledLyricsSignal) {
+            lastHandledLyricsSignal = lyricsToggleSignal
+            showLyricsPanel = !showLyricsPanel
+        }
+    }
+
+    LaunchedEffect(showFavoriteBurst) {
+        if (showFavoriteBurst) {
+            delay(750L)
+            showFavoriteBurst = false
         }
     }
 
@@ -171,6 +185,52 @@ fun PlayerScreen(
         } else {
             val idx = lyricLines.indexOfLast { position >= it.timestampMs }
             if (idx == -1) 0 else idx
+        }
+    }
+
+    fun launchLyricCardShare(startIndex: Int) {
+        val quoteSlice = if (lyricLines.isNotEmpty()) {
+            val safeStart = startIndex.coerceIn(0, lyricLines.lastIndex)
+            lyricLines.subList(safeStart, (safeStart + 4).coerceAtMost(lyricLines.size)).map { it.text }
+        } else {
+            emptyList()
+        }
+        playerScope.launch {
+            try {
+                val chooser = withContext(Dispatchers.IO) {
+                    val art = ShareCardGenerator.loadTrackArtworkBitmap(context, currentSong.albumArtUri)
+                    val bmp = ShareCardGenerator.renderLyricCardBitmap(
+                        track = currentSong,
+                        lyricLines = quoteSlice,
+                        isDarkTheme = isDarkTheme,
+                        artworkBitmap = art
+                    )
+                    ShareCardGenerator.saveBitmapAndCreateShareIntent(
+                        context = context,
+                        bitmap = bmp,
+                        filenamePrefix = "pulse_lyrics_${currentSong.id}",
+                        shareSubject = "${currentSong.title} · ${currentSong.artist}"
+                    )
+                }
+                context.startActivity(chooser)
+            } catch (_: Exception) {
+                Toast.makeText(context, "Unable to share lyric card", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let {
+            try {
+                context.contentResolver.openInputStream(it)?.use { inputStream ->
+                    val content = inputStream.bufferedReader().use { reader -> reader.readText() }
+                    fileLyricText = content
+                }
+            } catch (e: Exception) {
+                Toast.makeText(context, "Failed to read file: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -285,6 +345,19 @@ fun PlayerScreen(
                             )
                         }
 
+                        if (showLyricsPanel && lyricLines.isNotEmpty()) {
+                            IconButton(
+                                onClick = { launchLyricCardShare(currentLyricIndex) },
+                                modifier = Modifier.testTag("share_lyric_card_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Share,
+                                    contentDescription = "Share Lyric Card",
+                                    tint = fgColor,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
                         if (showLyricsPanel && viewModel != null) {
                             IconButton(onClick = { showLyricInputDialog = true }) {
                                 Icon(
@@ -314,29 +387,77 @@ fun PlayerScreen(
                 contentAlignment = Alignment.Center
             ) {
                 if (!showLyricsPanel) {
-                    val infiniteTransition = rememberInfiniteTransition(label = "ArtworkSpin")
-                    val rotation by infiniteTransition.animateFloat(
-                        initialValue = 0f,
-                        targetValue = 360f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(24000, easing = LinearEasing),
-                            repeatMode = RepeatMode.Restart
-                        ),
-                        label = "Rotation"
+                    var artworkDragX by remember(currentSong.id) { mutableStateOf(0f) }
+                    val animatedArtworkX by animateFloatAsState(
+                        targetValue = artworkDragX,
+                        animationSpec = if (artworkDragX == 0f) spring(stiffness = Spring.StiffnessMediumLow) else snap(),
+                        label = "ArtworkSwipeX"
                     )
 
-                    AsyncImage(
-                        model = currentSong.albumArtUri,
-                        contentDescription = "Album Cover",
-                        contentScale = ContentScale.Crop,
+                    Box(
                         modifier = Modifier
                             .size(304.dp)
-                            .shadow(16.dp, RoundedCornerShape(22.dp))
-                            .graphicsLayer { if (isPlaying) rotationZ = rotation * 0.0f }
-                            .clip(RoundedCornerShape(22.dp))
-                            .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(22.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                    )
+                            .offset { IntOffset(animatedArtworkX.roundToInt(), 0) }
+                            .pointerInput(currentSong.id) {
+                                detectHorizontalDragGestures(
+                                    onDragEnd = {
+                                        when {
+                                            artworkDragX < -110f -> playbackConnection.skipToNext()
+                                            artworkDragX > 110f -> playbackConnection.skipToPrevious()
+                                        }
+                                        artworkDragX = 0f
+                                    },
+                                    onDragCancel = { artworkDragX = 0f },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        artworkDragX = (artworkDragX + dragAmount).coerceIn(-180f, 180f)
+                                    }
+                                )
+                            }
+                            .pointerInput(currentSong.id, currentSong.isFavorite) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        viewModel?.toggleFavorite(currentSong)
+                                        showFavoriteBurst = true
+                                    }
+                                )
+                            }
+                            .testTag("player_artwork_gesture_container"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AsyncImage(
+                            model = currentSong.albumArtUri,
+                            contentDescription = "Album Cover",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .shadow(16.dp, RoundedCornerShape(22.dp))
+                                .clip(RoundedCornerShape(22.dp))
+                                .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(22.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                        )
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showFavoriteBurst,
+                            enter = androidx.compose.animation.scaleIn() + androidx.compose.animation.fadeIn(),
+                            exit = androidx.compose.animation.scaleOut() + androidx.compose.animation.fadeOut()
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.92f),
+                                modifier = Modifier.size(64.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Favorite,
+                                        contentDescription = "Favorite Toggled",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } else {
                     SyncedLyricsPanel(
                         lyricLines = lyricLines,
@@ -344,6 +465,7 @@ fun PlayerScreen(
                         onSeekTo = { timestamp -> playbackConnection.seekTo(timestamp) },
                         onImportClick = { showLyricInputDialog = true },
                         onFetchOnlineClick = { viewModel?.fetchLyricsForTrack(currentSong) },
+                        onShareLine = { idx -> launchLyricCardShare(idx) },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -818,6 +940,7 @@ fun PlayerScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SyncedLyricsPanel(
     lyricLines: List<LyricLine>,
@@ -825,6 +948,7 @@ fun SyncedLyricsPanel(
     onSeekTo: (Long) -> Unit,
     onImportClick: () -> Unit,
     onFetchOnlineClick: (() -> Unit)? = null,
+    onShareLine: ((Int) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val fgColor = MaterialTheme.colorScheme.onBackground
@@ -1008,13 +1132,18 @@ fun SyncedLyricsPanel(
                             if (isActive) fgColor.copy(alpha = 0.08f)
                             else Color.Transparent
                         )
-                        .clickable {
-                            onSeekTo(line.timestampMs)
-                            isUserInteracting = false
-                            scope.launch {
-                                scrollToCenter(index)
+                        .combinedClickable(
+                            onClick = {
+                                onSeekTo(line.timestampMs)
+                                isUserInteracting = false
+                                scope.launch {
+                                    scrollToCenter(index)
+                                }
+                            },
+                            onLongClick = {
+                                onShareLine?.invoke(index)
                             }
-                        }
+                        )
                         .padding(horizontal = 20.dp, vertical = 10.dp)
                         .testTag("lyric_line_$index"),
                     contentAlignment = Alignment.Center

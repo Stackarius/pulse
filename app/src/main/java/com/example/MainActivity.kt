@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
@@ -74,16 +75,19 @@ import com.example.pulse.ui.components.TrackActionsBottomSheet
 import com.example.pulse.ui.components.VoiceCommandBottomSheet
 import com.example.pulse.ui.screens.HomeScreen
 import com.example.pulse.ui.screens.LibraryScreen
+import com.example.pulse.ui.screens.MusicWrappedScreen
 import com.example.pulse.ui.screens.PlayerScreen
 import com.example.pulse.ui.screens.PlaylistsScreen
 import com.example.pulse.ui.screens.SearchScreen
 import com.example.pulse.ui.screens.SettingsScreen
 import com.example.pulse.ui.viewmodels.MainViewModel
+import com.example.pulse.ui.widget.PulseWidgetProvider
 import com.example.ui.theme.MyApplicationTheme
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var mainViewModel: MainViewModel
+    private var pendingWidgetActionState = mutableStateOf<String?>(null)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -101,10 +105,25 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        pendingWidgetActionState.value = intent?.getStringExtra(PulseWidgetProvider.EXTRA_WIDGET_ACTION)
 
         setContent {
             mainViewModel = viewModel()
             val isDarkTheme by mainViewModel.isDarkTheme.collectAsState()
+            val pendingWidgetAction by pendingWidgetActionState
+
+            LaunchedEffect(pendingWidgetAction) {
+                when (pendingWidgetAction) {
+                    PulseWidgetProvider.WIDGET_ACTION_VOICE -> {
+                        mainViewModel.openVoiceAssistant()
+                        pendingWidgetActionState.value = null
+                    }
+                    PulseWidgetProvider.WIDGET_ACTION_WRAPPED -> {
+                        mainViewModel.openWrapped()
+                        pendingWidgetActionState.value = null
+                    }
+                }
+            }
 
             SideEffect {
                 enableEdgeToEdge(
@@ -155,6 +174,14 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(PulseWidgetProvider.EXTRA_WIDGET_ACTION)?.let { action ->
+            pendingWidgetActionState.value = action
+        }
+    }
 }
 
 @Composable
@@ -190,6 +217,12 @@ fun PulseMainLayout(viewModel: MainViewModel) {
     var isPlayerExpanded by rememberSaveable { mutableStateOf(false) }
     val isVoiceAssistantOpen by viewModel.isVoiceAssistantOpen.collectAsState()
     val selectedTrackForMenu by viewModel.selectedTrackForMenu.collectAsState()
+
+    LaunchedEffect(currentScreen) {
+        if (currentScreen is MainViewModel.Screen.Wrapped) {
+            isPlayerExpanded = false
+        }
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -378,6 +411,10 @@ fun PulseMainLayout(viewModel: MainViewModel) {
                     )
                     is MainViewModel.Screen.Settings -> SettingsScreen(
                         viewModel = viewModel
+                    )
+                    is MainViewModel.Screen.Wrapped -> MusicWrappedScreen(
+                        viewModel = viewModel,
+                        onTrackSelect = playTrackLambda
                     )
                 }
             }

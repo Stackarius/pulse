@@ -9,6 +9,7 @@ import com.example.pulse.data.local.ThemePreferences
 import com.example.pulse.data.remote.gemini.GeminiPlaylistService
 import com.example.pulse.domain.model.GeminiPlaylistUiState
 import com.example.pulse.domain.model.GeminiSmartPlaylist
+import com.example.pulse.domain.model.MusicWrapped
 import com.example.pulse.domain.model.Playlist
 import com.example.pulse.domain.model.PlaytimeStats
 import com.example.pulse.domain.model.Track
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 import java.io.File
+import java.util.Calendar
 
 enum class LibrarySortOption(val label: String) {
     TITLE("Title"),
@@ -68,6 +70,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDarkTheme(isDark: Boolean) {
         viewModelScope.launch {
             themePreferences.setDarkTheme(isDark)
+            com.example.pulse.ui.widget.PulseWidgetProvider.updateAllWidgets(getApplication())
         }
     }
 
@@ -214,6 +217,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isVoiceAssistantOpen = MutableStateFlow(false)
     val isVoiceAssistantOpen: StateFlow<Boolean> = _isVoiceAssistantOpen.asStateFlow()
 
+    // Voice-triggered Lyrics Panel toggle counter (observed by PlayerScreen)
+    private val _lyricsToggleSignal = MutableStateFlow(0)
+    val lyricsToggleSignal: StateFlow<Int> = _lyricsToggleSignal.asStateFlow()
+
+    // Music Wrapped State (Monthly & Annual)
+    private val initialCalendar = Calendar.getInstance()
+    private val _wrappedIsAnnual = MutableStateFlow(false)
+    val wrappedIsAnnual: StateFlow<Boolean> = _wrappedIsAnnual.asStateFlow()
+
+    private val _wrappedYear = MutableStateFlow(initialCalendar.get(Calendar.YEAR))
+    val wrappedYear: StateFlow<Int> = _wrappedYear.asStateFlow()
+
+    private val _wrappedMonthIndex = MutableStateFlow(initialCalendar.get(Calendar.MONTH))
+    val wrappedMonthIndex: StateFlow<Int> = _wrappedMonthIndex.asStateFlow()
+
+    private val _wrappedState = MutableStateFlow<MusicWrapped?>(null)
+    val wrappedState: StateFlow<MusicWrapped?> = _wrappedState.asStateFlow()
+
+    private val _isWrappedLoading = MutableStateFlow(false)
+    val isWrappedLoading: StateFlow<Boolean> = _isWrappedLoading.asStateFlow()
+
+    private var previousScreenBeforeWrapped: Screen = Screen.Home
+
     // Hands-free Voice Command Engine
     val voiceCommandManager: VoiceCommandManager = VoiceCommandManager(
         context = application.applicationContext,
@@ -232,7 +258,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 destination == "Playlists" -> navigateTo(Screen.Playlists)
                 destination == "Settings" -> navigateTo(Screen.Settings)
                 destination == "Home" -> navigateTo(Screen.Home)
+                destination == "Wrapped" -> openWrapped()
             }
+        },
+        onOpenWrapped = { isAnnual ->
+            openWrapped(isAnnual = isAnnual)
+        },
+        onToggleLyrics = {
+            _lyricsToggleSignal.value += 1
         }
     )
 
@@ -526,6 +559,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         voiceCommandManager.cancelListening()
     }
 
+    fun openWrapped(isAnnual: Boolean? = null) {
+        if (_currentScreen.value !is Screen.Wrapped) {
+            previousScreenBeforeWrapped = _currentScreen.value
+        }
+        if (isAnnual != null) {
+            _wrappedIsAnnual.value = isAnnual
+        }
+        _isVoiceAssistantOpen.value = false
+        navigateTo(Screen.Wrapped)
+        loadMusicWrapped()
+    }
+
+    fun closeWrapped() {
+        navigateTo(previousScreenBeforeWrapped)
+    }
+
+    fun selectWrappedMode(isAnnual: Boolean) {
+        if (_wrappedIsAnnual.value != isAnnual) {
+            _wrappedIsAnnual.value = isAnnual
+            loadMusicWrapped()
+        }
+    }
+
+    fun selectWrappedYear(year: Int) {
+        val boundedYear = year.coerceIn(2020, Calendar.getInstance().get(Calendar.YEAR) + 1)
+        if (_wrappedYear.value != boundedYear) {
+            _wrappedYear.value = boundedYear
+            loadMusicWrapped()
+        }
+    }
+
+    fun selectWrappedMonth(monthIndex: Int) {
+        val safeMonth = monthIndex.coerceIn(0, 11)
+        if (_wrappedMonthIndex.value != safeMonth || _wrappedIsAnnual.value) {
+            _wrappedIsAnnual.value = false
+            _wrappedMonthIndex.value = safeMonth
+            loadMusicWrapped()
+        }
+    }
+
+    fun loadMusicWrapped() {
+        viewModelScope.launch {
+            _isWrappedLoading.value = true
+            try {
+                _wrappedState.value = musicRepository.getMusicWrapped(
+                    isAnnual = _wrappedIsAnnual.value,
+                    year = _wrappedYear.value,
+                    monthIndex = _wrappedMonthIndex.value
+                )
+            } finally {
+                _isWrappedLoading.value = false
+            }
+        }
+    }
+
+    fun saveWrappedPlaylist(wrapped: MusicWrapped) {
+        if (wrapped.topTracks.isEmpty()) return
+        viewModelScope.launch {
+            musicRepository.generateSmartPlaylistFromTracks(wrapped.periodTitle, wrapped.topTracks)
+            _scanNotificationMessage.value = "Saved '${wrapped.periodTitle}' to Playlists."
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         voiceCommandManager.release()
@@ -537,5 +633,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         object Library : Screen
         object Playlists : Screen
         object Settings : Screen
+        object Wrapped : Screen
     }
 }

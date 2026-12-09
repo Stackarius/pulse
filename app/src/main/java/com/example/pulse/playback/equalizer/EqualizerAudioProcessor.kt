@@ -35,6 +35,14 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
     var virtualizerAmount: Float = 0f // 0f to 1f
         private set
 
+    @Volatile
+    var isVolumeNormalizationEnabled: Boolean = false
+        private set
+
+    // Loudness Normalizer envelope (target RMS ~ -14 dBFS linear 0.20)
+    private var currentNormGain: Float = 1.0f
+    private var smoothedRms: Float = 0.20f
+
     // Stream Audio Properties
     private var sampleRate: Int = 44100
     private var channelCount: Int = 2
@@ -102,8 +110,9 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
         inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
         outputBuffer.order(ByteOrder.LITTLE_ENDIAN)
 
-        val active = isEnabled
-        if (!active) {
+        val eqActive = isEnabled
+        val normActive = isVolumeNormalizationEnabled
+        if (!eqActive && !normActive) {
             // Bypass mode: direct ultra-fast byte copy
             outputBuffer.put(inputBuffer)
             outputBuffer.flip()
@@ -122,6 +131,27 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
             var localHighMidEnergy = 0f
             var localTrebleEnergy = 0f
 
+            // Estimate buffer RMS for loudness normalization before processing
+            if (normActive && totalShorts > 0) {
+                val startPos = inputBuffer.position()
+                var sumSquares = 0.0
+                for (i in 0 until totalShorts) {
+                    val s = inputBuffer.getShort(startPos + i * 2) / 32768.0f
+                    sumSquares += s * s
+                }
+                val bufferRms = sqrt((sumSquares / totalShorts).toFloat()).coerceAtLeast(0.001f)
+                // Only adapt strongly on audible music (skip near-silence tails)
+                if (bufferRms > 0.012f) {
+                    smoothedRms = smoothedRms * 0.94f + bufferRms * 0.06f
+                    val desiredGain = (0.20f / smoothedRms.coerceAtLeast(0.03f)).coerceIn(0.55f, 2.15f)
+                    currentNormGain = currentNormGain * 0.92f + desiredGain * 0.08f
+                }
+            } else {
+                currentNormGain = 1.0f
+            }
+
+            val normGain = if (normActive) currentNormGain else 1.0f
+
             for (f in 0 until totalFrames) {
                 // Collect samples across channels
                 var leftSample = 0f
@@ -129,16 +159,18 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
 
                 for (ch in 0 until channels) {
                     val rawShort = inputBuffer.short
-                    var sample = rawShort / 32768.0f
+                    var sample = (rawShort / 32768.0f) * normGain
 
-                    // Apply Bass Boost low shelf if active
-                    if (bassBoostAmount > 0.01f) {
-                        sample = processBiquad(sample, bassShelfFilter, bassShelfStates[ch])
-                    }
+                    if (eqActive) {
+                        // Apply Bass Boost low shelf if active
+                        if (bassBoostAmount > 0.01f) {
+                            sample = processBiquad(sample, bassShelfFilter, bassShelfStates[ch])
+                        }
 
-                    // Apply 5-Band Peaking Equalizer
-                    for (b in bandFrequencies.indices) {
-                        sample = processBiquad(sample, filters[b], filterStates[ch][b])
+                        // Apply 5-Band Peaking Equalizer
+                        for (b in bandFrequencies.indices) {
+                            sample = processBiquad(sample, filters[b], filterStates[ch][b])
+                        }
                     }
 
                     if (ch == 0) leftSample = sample
@@ -201,15 +233,34 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
             // Float PCM processing
             val totalFloats = remainingBytes / 4
             val totalFrames = totalFloats / channels
+            if (normActive && totalFloats > 0) {
+                val startPos = inputBuffer.position()
+                var sumSquares = 0.0
+                for (i in 0 until totalFloats) {
+                    val s = inputBuffer.getFloat(startPos + i * 4)
+                    sumSquares += s * s
+                }
+                val bufferRms = sqrt((sumSquares / totalFloats).toFloat()).coerceAtLeast(0.001f)
+                if (bufferRms > 0.012f) {
+                    smoothedRms = smoothedRms * 0.94f + bufferRms * 0.06f
+                    val desiredGain = (0.20f / smoothedRms.coerceAtLeast(0.03f)).coerceIn(0.55f, 2.15f)
+                    currentNormGain = currentNormGain * 0.92f + desiredGain * 0.08f
+                }
+            } else {
+                currentNormGain = 1.0f
+            }
+            val normGain = if (normActive) currentNormGain else 1.0f
 
             for (f in 0 until totalFrames) {
                 for (ch in 0 until channels) {
-                    var sample = inputBuffer.float
-                    if (bassBoostAmount > 0.01f) {
-                        sample = processBiquad(sample, bassShelfFilter, bassShelfStates[ch])
-                    }
-                    for (b in bandFrequencies.indices) {
-                        sample = processBiquad(sample, filters[b], filterStates[ch][b])
+                    var sample = inputBuffer.float * normGain
+                    if (eqActive) {
+                        if (bassBoostAmount > 0.01f) {
+                            sample = processBiquad(sample, bassShelfFilter, bassShelfStates[ch])
+                        }
+                        for (b in bandFrequencies.indices) {
+                            sample = processBiquad(sample, filters[b], filterStates[ch][b])
+                        }
                     }
                     sample = softClip(sample)
                     outputBuffer.putFloat(sample)
@@ -241,6 +292,8 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
         }
         virtualizerBuffer.fill(0f)
         virtualizerIndex = 0
+        currentNormGain = 1.0f
+        smoothedRms = 0.20f
     }
 
     /**
@@ -337,6 +390,14 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
     // Public Controls
     fun setEqualizerEnabled(enabled: Boolean) {
         this.isEnabled = enabled
+    }
+
+    fun setVolumeNormalizationEnabled(enabled: Boolean) {
+        this.isVolumeNormalizationEnabled = enabled
+        if (!enabled) {
+            currentNormGain = 1.0f
+            smoothedRms = 0.20f
+        }
     }
 
     fun setBandGain(bandIndex: Int, gainDb: Float) {

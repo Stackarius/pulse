@@ -2,11 +2,11 @@ name: Android CI & Release
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, "feature/**" ]
     tags:
       - "v*"
   pull_request:
-    branches: [ main, master ]
+    branches: [ main, master, "feature/**" ]
   workflow_dispatch:
 
 permissions:

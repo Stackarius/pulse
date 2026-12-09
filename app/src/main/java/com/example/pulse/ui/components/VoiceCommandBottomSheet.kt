@@ -353,14 +353,38 @@ fun VoiceCommandBottomSheet(
                             .padding(vertical = 6.dp)
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
-                            Text(
-                                text = "“${state.spokenText}”",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = fgColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "“${state.spokenText}”",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = fgColor,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.background,
+                                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier
+                                        .clickable { manualTextInput = state.spokenText }
+                                        .testTag("voice_edit_heard_button")
+                                ) {
+                                    Text(
+                                        text = "Edit",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = fgColor,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
 
                             Spacer(modifier = Modifier.height(6.dp))
 
@@ -369,6 +393,36 @@ fun VoiceCommandBottomSheet(
                                 fontSize = 13.5.sp,
                                 color = mutedColor
                             )
+
+                            if (state.alternatives.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = "Other heard interpretations",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = mutedColor
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(state.alternatives) { alt ->
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.background,
+                                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                                            modifier = Modifier
+                                                .clickable { voiceManager.executeVoiceCommand(alt) }
+                                                .testTag("voice_alternative_chip")
+                                        ) {
+                                            Text(
+                                                text = alt,
+                                                fontSize = 11.5.sp,
+                                                color = fgColor,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
 
                             if (state.matchedTrack != null) {
                                 Spacer(modifier = Modifier.height(10.dp))
@@ -421,23 +475,59 @@ fun VoiceCommandBottomSheet(
                             .fillMaxWidth()
                             .padding(vertical = 6.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                        Column(
                             modifier = Modifier.padding(12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.ErrorOutline,
-                                contentDescription = "Error",
-                                tint = fgColor,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = state.message,
-                                fontSize = 12.5.sp,
-                                color = fgColor,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ErrorOutline,
+                                    contentDescription = "Error",
+                                    tint = fgColor,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = state.message,
+                                    fontSize = 12.5.sp,
+                                    color = fgColor,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.clickable { voiceManager.startListening() }
+                                ) {
+                                    Text(
+                                        text = "Try Again",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+                                if (state.lastPartialText.isNotBlank()) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.background,
+                                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                                        modifier = Modifier.clickable { manualTextInput = state.lastPartialText }
+                                    ) {
+                                        Text(
+                                            text = "Edit “${state.lastPartialText}”",
+                                            fontSize = 11.5.sp,
+                                            color = fgColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -476,9 +566,9 @@ fun VoiceCommandBottomSheet(
             val suggestionPrompts = when (selectedCategoryIndex) {
                 0 -> listOf(
                     "Play Blinding Lights",
-                    "Play Starboy",
                     "Play songs by The Weeknd",
                     "Play favorites",
+                    "Play most played",
                     "Play random song",
                     "Search jazz"
                 )
@@ -491,12 +581,12 @@ fun VoiceCommandBottomSheet(
                     "Rewind 15 seconds"
                 )
                 2 -> listOf(
+                    "Shuffle on and play favorites",
                     "Turn on shuffle",
-                    "Shuffle off",
                     "Repeat one",
-                    "Repeat all",
-                    "Speed 1.25x",
-                    "Normal speed"
+                    "Set point A",
+                    "Set point B",
+                    "Clear loop"
                 )
                 3 -> listOf(
                     "Max bass boost",
@@ -507,12 +597,12 @@ fun VoiceCommandBottomSheet(
                     "Disable equalizer"
                 )
                 else -> listOf(
+                    "Show monthly wrap",
+                    "Show yearly wrap",
                     "Add to favorites",
-                    "Remove from favorites",
                     "What song is this?",
                     "Sleep in 20 minutes",
-                    "Cancel sleep timer",
-                    "Open equalizer"
+                    "Cancel sleep timer"
                 )
             }
 

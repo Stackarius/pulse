@@ -164,6 +164,15 @@ interface PlaylistDao {
     @Query("SELECT COUNT(*) FROM playback_history WHERE timestamp BETWEEN :startTime AND :endTime")
     suspend fun getHistoryCountInRange(startTime: Long, endTime: Long): Int
 
+    @Query("SELECT * FROM playback_history WHERE timestamp BETWEEN :startTime AND :endTime ORDER BY timestamp DESC")
+    suspend fun getHistoryEventsInRange(startTime: Long, endTime: Long): List<PlaybackHistoryEntity>
+
+    @Query("SELECT MIN(timestamp) FROM playback_history")
+    suspend fun getEarliestHistoryTimestamp(): Long?
+
+    @Query("SELECT timestamp FROM playback_history ORDER BY timestamp ASC")
+    suspend fun getAllHistoryTimestamps(): List<Long>
+
     @Query("SELECT * FROM playback_history ORDER BY timestamp DESC LIMIT :limit")
     suspend fun getRecentPlaybackHistory(limit: Int): List<PlaybackHistoryEntity>
 

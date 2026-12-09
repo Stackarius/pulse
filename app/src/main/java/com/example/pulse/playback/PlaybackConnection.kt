@@ -67,6 +67,9 @@ class PlaybackConnection(
     val trackResumePositions: StateFlow<Map<Long, Long>> = playerPreferences.trackResumePositions
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
+    val isVolumeNormalizationEnabled: StateFlow<Boolean> = playerPreferences.isVolumeNormalizationEnabled
+        .stateIn(scope, SharingStarted.Eagerly, false)
+
     // Reactive Playback States backed by Media3 MediaControllerWrapper
     private val _currentTrack = MutableStateFlow<Track?>(null)
     val currentTrack: StateFlow<Track?> = _currentTrack.asStateFlow()
@@ -111,6 +114,15 @@ class PlaybackConnection(
         observeCrossfadeEnvelope()
         observeAbLoop()
         observePlaybackResumePersistence()
+        observeVolumeNormalization()
+    }
+
+    private fun observeVolumeNormalization() {
+        scope.launch {
+            isVolumeNormalizationEnabled.collect { enabled ->
+                equalizerProcessor.setVolumeNormalizationEnabled(enabled)
+            }
+        }
     }
 
     private fun observeMediaController() {
@@ -628,6 +640,13 @@ class PlaybackConnection(
     fun resetEqualizerToFlat() {
         val flatPreset = EqualizerDefaults.PRESETS.first { it.id == "flat" }
         applyPreset(flatPreset)
+    }
+
+    fun setVolumeNormalizationEnabled(enabled: Boolean) {
+        equalizerProcessor.setVolumeNormalizationEnabled(enabled)
+        scope.launch {
+            playerPreferences.setVolumeNormalizationEnabled(enabled)
+        }
     }
 
     fun release() {
